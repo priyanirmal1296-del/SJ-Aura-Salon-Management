@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { getDb, stripId } from '../db.js';
 import {
   COOKIE_NAME,
   createSessionToken,
@@ -9,6 +9,10 @@ import {
 } from '../auth.js';
 
 const router = Router();
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 router.get('/me', requireAuth, (req, res) => {
   res.json({
@@ -21,22 +25,24 @@ router.get('/me', requireAuth, (req, res) => {
   });
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password are required.' });
   }
 
-  const db = getDb();
-  const user = db
-    .prepare('SELECT id, username, display_name, password_hash, role FROM users WHERE LOWER(username) = LOWER(?)')
-    .get(String(username).trim());
+  const db = await getDb();
+  const cleanUser = escapeRegex(String(username).trim());
+  const user = await db
+    .collection('users')
+    .findOne({ username: { $regex: `^${cleanUser}$`, $options: 'i' } });
 
   if (!user || !verifyPassword(String(password), user.password_hash)) {
     return res.status(401).json({ error: 'Invalid username or password.' });
   }
 
-  const token = createSessionToken(user);
+  const clean = stripId(user);
+  const token = createSessionToken(clean);
   res.cookie(COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -47,26 +53,28 @@ router.post('/login', (req, res) => {
   res.json({
     token,
     user: {
-      id: user.id,
-      username: user.username,
-      displayName: user.display_name,
-      role: user.role,
+      id: clean.id,
+      username: clean.username,
+      displayName: clean.display_name,
+      role: clean.role,
     },
   });
 });
 
-router.post('/logout', (req, res) => {
+router.post('/logout', (_req, res) => {
   res.clearCookie(COOKIE_NAME, { path: '/' });
   res.json({ ok: true });
 });
 
-router.post('/change-password', requireAuth, (req, res) => {
+router.post('/change-password', requireAuth, async (req, res) => {
   const { currentPassword, newPassword, displayName } = req.body || {};
-  const db = getDb();
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.uid);
+  const db = await getDb();
+  const user = await db.collection('users').findOne({ id: req.user.uid });
   if (!user) {
     return res.status(404).json({ error: 'User not found.' });
   }
+
+  const updates = {};
 
   if (newPassword !== undefined && newPassword !== '') {
     if (!currentPassword || !verifyPassword(String(currentPassword), user.password_hash)) {
@@ -75,22 +83,18 @@ router.post('/change-password', requireAuth, (req, res) => {
     if (String(newPassword).length < 4) {
       return res.status(400).json({ error: 'New password must be at least 4 characters long.' });
     }
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-      hashPassword(String(newPassword)),
-      user.id
-    );
+    updates.password_hash = hashPassword(String(newPassword));
   }
 
   if (displayName && String(displayName).trim()) {
-    db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(
-      String(displayName).trim(),
-      user.id
-    );
+    updates.display_name = String(displayName).trim();
   }
 
-  const updated = db
-    .prepare('SELECT id, username, display_name, role FROM users WHERE id = ?')
-    .get(user.id);
+  if (Object.keys(updates).length > 0) {
+    await db.collection('users').updateOne({ id: user.id }, { $set: updates });
+  }
+
+  const updated = stripId(await db.collection('users').findOne({ id: user.id }));
   const token = createSessionToken(updated);
   res.cookie(COOKIE_NAME, token, {
     httpOnly: true,

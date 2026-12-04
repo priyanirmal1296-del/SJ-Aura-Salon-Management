@@ -1,78 +1,106 @@
 import { Router } from 'express';
-import { getDb, removeSampleData, seedSampleData } from '../db.js';
+import {
+  formatLocalDateTime,
+  getDb,
+  removeSampleData,
+  seedSampleData,
+  stripId,
+  stripIds,
+} from '../db.js';
 
 const router = Router();
 
-router.get('/', (req, res) => {
-  const db = getDb();
-  const settings = db.prepare('SELECT * FROM salon_settings WHERE id = 1').get();
-  const counts = {
-    customers: db.prepare('SELECT COUNT(*) AS cnt FROM customers').get().cnt,
-    visits: db.prepare('SELECT COUNT(*) AS cnt FROM visits').get().cnt,
-    services: db.prepare('SELECT COUNT(*) AS cnt FROM services').get().cnt,
-    expenses: db.prepare('SELECT COUNT(*) AS cnt FROM expenses').get().cnt,
-    sampleVisits: db.prepare('SELECT COUNT(*) AS cnt FROM visits WHERE is_sample = 1').get().cnt,
-    sampleExpenses: db.prepare('SELECT COUNT(*) AS cnt FROM expenses WHERE is_sample = 1').get().cnt,
-  };
+router.get('/', async (_req, res) => {
+  const db = await getDb();
+  const [settings, customers, visits, services, expenses, sampleVisits, sampleExpenses] =
+    await Promise.all([
+      db.collection('salon_settings').findOne({ id: 1 }),
+      db.collection('customers').countDocuments(),
+      db.collection('visits').countDocuments(),
+      db.collection('services').countDocuments(),
+      db.collection('expenses').countDocuments(),
+      db.collection('visits').countDocuments({ is_sample: 1 }),
+      db.collection('expenses').countDocuments({ is_sample: 1 }),
+    ]);
 
   res.json({
-    settings,
-    counts,
+    settings: stripId(settings),
+    counts: {
+      customers,
+      visits,
+      services,
+      expenses,
+      sampleVisits,
+      sampleExpenses,
+    },
     database: {
-      engine: process.env.DATABASE_URL ? 'PostgreSQL / Supabase' : 'SQLite (Persistent Local Storage)',
+      engine: `MongoDB Atlas (${process.env.MONGODB_DB_NAME || 'sj_aura'})`,
       supabaseSchemaPath: 'supabase/schema.sql',
     },
   });
 });
 
-router.put('/', (req, res) => {
+router.put('/', async (req, res) => {
   const { salonName, tagline, phone, address, gstNumber } = req.body || {};
-  const db = getDb();
-  const current = db.prepare('SELECT * FROM salon_settings WHERE id = 1').get();
+  const db = await getDb();
+  const current = await db.collection('salon_settings').findOne({ id: 1 });
 
-  db.prepare(
-    `UPDATE salon_settings SET
-      salon_name = ?, tagline = ?, phone = ?, address = ?, gst_number = ?,
-      updated_at = datetime('now', 'localtime')
-    WHERE id = 1`
-  ).run(
-    salonName !== undefined ? String(salonName).trim() || 'SJ Aura' : current.salon_name,
-    tagline !== undefined ? String(tagline).trim() : current.tagline,
-    phone !== undefined ? String(phone).trim() : current.phone,
-    address !== undefined ? String(address).trim() : current.address,
-    gstNumber !== undefined ? String(gstNumber).trim() : current.gst_number
+  await db.collection('salon_settings').updateOne(
+    { id: 1 },
+    {
+      $set: {
+        salon_name:
+          salonName !== undefined ? String(salonName).trim() || 'SJ Aura' : current.salon_name,
+        tagline: tagline !== undefined ? String(tagline).trim() : current.tagline,
+        phone: phone !== undefined ? String(phone).trim() : current.phone,
+        address: address !== undefined ? String(address).trim() : current.address,
+        gst_number: gstNumber !== undefined ? String(gstNumber).trim() : current.gst_number,
+        updated_at: formatLocalDateTime(),
+      },
+    }
   );
 
-  const updated = db.prepare('SELECT * FROM salon_settings WHERE id = 1').get();
-  res.json({ settings: updated });
+  const updated = await db.collection('salon_settings').findOne({ id: 1 });
+  res.json({ settings: stripId(updated) });
 });
 
-router.post('/remove-sample', (req, res) => {
-  const db = getDb();
-  const result = removeSampleData(db);
+router.post('/remove-sample', async (_req, res) => {
+  const db = await getDb();
+  const result = await removeSampleData(db);
   res.json({
     message: 'Sample data removed permanently. Your real salon records were preserved.',
     ...result,
   });
 });
 
-router.post('/load-sample', (req, res) => {
-  const db = getDb();
-  const result = seedSampleData(db);
+router.post('/load-sample', async (_req, res) => {
+  const db = await getDb();
+  const result = await seedSampleData(db);
   res.json(result);
 });
 
-router.get('/export', (req, res) => {
-  const db = getDb();
+router.get('/export', async (_req, res) => {
+  const db = await getDb();
+  const [settings, services, customers, visits, visitServices, payments, expenses] =
+    await Promise.all([
+      db.collection('salon_settings').findOne({ id: 1 }),
+      db.collection('services').find({}).sort({ id: 1 }).toArray(),
+      db.collection('customers').find({}).sort({ id: 1 }).toArray(),
+      db.collection('visits').find({}).sort({ id: 1 }).toArray(),
+      db.collection('visit_services').find({}).sort({ id: 1 }).toArray(),
+      db.collection('payments').find({}).sort({ id: 1 }).toArray(),
+      db.collection('expenses').find({}).sort({ id: 1 }).toArray(),
+    ]);
+
   const backup = {
     exportedAt: new Date().toISOString(),
-    settings: db.prepare('SELECT * FROM salon_settings WHERE id = 1').get(),
-    services: db.prepare('SELECT * FROM services ORDER BY id ASC').all(),
-    customers: db.prepare('SELECT * FROM customers ORDER BY id ASC').all(),
-    visits: db.prepare('SELECT * FROM visits ORDER BY id ASC').all(),
-    visit_services: db.prepare('SELECT * FROM visit_services ORDER BY id ASC').all(),
-    payments: db.prepare('SELECT * FROM payments ORDER BY id ASC').all(),
-    expenses: db.prepare('SELECT * FROM expenses ORDER BY id ASC').all(),
+    settings: stripId(settings),
+    services: stripIds(services),
+    customers: stripIds(customers),
+    visits: stripIds(visits),
+    visit_services: stripIds(visitServices),
+    payments: stripIds(payments),
+    expenses: stripIds(expenses),
   };
   res.setHeader('Content-Disposition', 'attachment; filename="sj-aura-backup.json"');
   res.json(backup);

@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,13 +16,12 @@ import settingsRoutes from './routes/settings.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp() {
-  getDb();
-
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
-  app.get('/api/health', (req, res) => {
-    res.json({ ok: true, salon: 'SJ Aura', date: formatLocalDate() });
+  app.get('/api/health', async (_req, res) => {
+    await getDb();
+    res.json({ ok: true, salon: 'SJ Aura', database: 'mongodb', date: formatLocalDate() });
   });
 
   app.use('/api/auth', authRoutes);
@@ -34,18 +34,26 @@ export function createApp() {
   app.use('/api/reports', requireAuth, reportsRoutes);
   app.use('/api/settings', requireAuth, settingsRoutes);
 
-  app.get('/api/dashboard', requireAuth, (req, res) => {
-    const db = getDb();
+  app.get('/api/dashboard', requireAuth, async (req, res) => {
+    const db = await getDb();
     const today = req.query.date ? String(req.query.date) : formatLocalDate();
-    const data = getDailySummaryData(db, today);
-    const pendingEntries = db
-      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(remaining_balance), 0) AS total FROM visits WHERE remaining_balance > 0')
-      .get();
+    const data = await getDailySummaryData(db, today);
+
+    const pendingVisits = await db
+      .collection('visits')
+      .find({ remaining_balance: { $gt: 0 } }, { projection: { remaining_balance: 1 } })
+      .toArray();
+
+    const pendingTotal = pendingVisits.reduce(
+      (sum, v) => sum + Number(v.remaining_balance || 0),
+      0
+    );
+
     res.json({
       ...data,
       allTimePending: {
-        count: Number(pendingEntries.cnt || 0),
-        amount: Math.round(Number(pendingEntries.total || 0) * 100) / 100,
+        count: pendingVisits.length,
+        amount: Math.round(pendingTotal * 100) / 100,
       },
     });
   });
@@ -54,10 +62,15 @@ export function createApp() {
   const distDir = path.join(__dirname, '..', 'client', 'dist');
   if (fs.existsSync(distDir)) {
     app.use(express.static(distDir));
-    app.get(/^(?!\/api\/).*/, (req, res) => {
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  app.use((err, _req, res, _next) => {
+    console.error('SJ Aura API error:', err);
+    res.status(err?.status || 500).json({ error: err?.message || 'Internal server error.' });
+  });
 
   return app;
 }
@@ -66,6 +79,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const port = Number(process.env.PORT || 4000);
   const app = createApp();
+  await getDb();
   app.listen(port, () => {
     console.log(`SJ Aura API server running on http://localhost:${port}`);
   });

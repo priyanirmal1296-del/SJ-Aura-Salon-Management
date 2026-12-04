@@ -1,18 +1,25 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { formatLocalDateTime, getDb, getNextSequence, stripId, stripIds } from '../db.js';
 
 const router = Router();
 
-router.get('/', (req, res) => {
-  const db = getDb();
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const activeOnly = req.query.activeOnly === 'true';
-  const rows = activeOnly
-    ? db.prepare('SELECT * FROM services WHERE is_active = 1 ORDER BY category ASC, name ASC').all()
-    : db.prepare('SELECT * FROM services ORDER BY is_active DESC, category ASC, name ASC').all();
-  res.json({ services: rows });
+  const filter = activeOnly ? { is_active: 1 } : {};
+  const sort = activeOnly
+    ? { category: 1, name: 1 }
+    : { is_active: -1, category: 1, name: 1 };
+
+  const rows = await db.collection('services').find(filter).sort(sort).toArray();
+  res.json({ services: stripIds(rows) });
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const { name, category = 'Other', price, isActive = true } = req.body || {};
   const trimmedName = String(name || '').trim();
   const numPrice = Number(price);
@@ -24,29 +31,34 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: 'Service price must be a valid non-negative number.' });
   }
 
-  const db = getDb();
-  const duplicate = db
-    .prepare('SELECT id FROM services WHERE LOWER(name) = LOWER(?)')
-    .get(trimmedName);
+  const db = await getDb();
+  const duplicate = await db.collection('services').findOne({
+    name: { $regex: `^${escapeRegex(trimmedName)}$`, $options: 'i' },
+  });
   if (duplicate) {
     return res.status(409).json({ error: `A service named "${trimmedName}" already exists.` });
   }
 
-  const result = db
-    .prepare(
-      'INSERT INTO services (name, category, price, is_active, is_sample) VALUES (?, ?, ?, ?, 0)'
-    )
-    .run(trimmedName, String(category || 'Other').trim(), Math.round(numPrice * 100) / 100, isActive ? 1 : 0);
+  const id = await getNextSequence(db, 'services');
+  const doc = {
+    id,
+    name: trimmedName,
+    category: String(category || 'Other').trim(),
+    price: Math.round(numPrice * 100) / 100,
+    is_active: isActive ? 1 : 0,
+    is_sample: 0,
+    created_at: formatLocalDateTime(),
+  };
 
-  const created = db.prepare('SELECT * FROM services WHERE id = ?').get(result.lastInsertRowid);
-  res.status(201).json({ service: created });
+  await db.collection('services').insertOne(doc);
+  res.status(201).json({ service: stripId(doc) });
 });
 
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const { name, category, price, is_active, isActive } = req.body || {};
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM services WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('services').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Service not found.' });
   }
@@ -64,30 +76,39 @@ router.put('/:id', (req, res) => {
     return res.status(400).json({ error: 'Service price must be a valid non-negative number.' });
   }
 
-  const duplicate = db
-    .prepare('SELECT id FROM services WHERE LOWER(name) = LOWER(?) AND id != ?')
-    .get(nextName, id);
+  const duplicate = await db.collection('services').findOne({
+    name: { $regex: `^${escapeRegex(nextName)}$`, $options: 'i' },
+    id: { $ne: id },
+  });
   if (duplicate) {
     return res.status(409).json({ error: `Another service named "${nextName}" already exists.` });
   }
 
-  db.prepare(
-    'UPDATE services SET name = ?, category = ?, price = ?, is_active = ? WHERE id = ?'
-  ).run(nextName, nextCategory, Math.round(nextPrice * 100) / 100, nextActive, id);
+  await db.collection('services').updateOne(
+    { id },
+    {
+      $set: {
+        name: nextName,
+        category: nextCategory,
+        price: Math.round(nextPrice * 100) / 100,
+        is_active: nextActive,
+      },
+    }
+  );
 
-  const updated = db.prepare('SELECT * FROM services WHERE id = ?').get(id);
-  res.json({ service: updated });
+  const updated = await db.collection('services').findOne({ id });
+  res.json({ service: stripId(updated) });
 });
 
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM services WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('services').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Service not found.' });
   }
 
-  db.prepare('DELETE FROM services WHERE id = ?').run(id);
+  await db.collection('services').deleteOne({ id });
   res.json({ ok: true, deletedId: id });
 });
 

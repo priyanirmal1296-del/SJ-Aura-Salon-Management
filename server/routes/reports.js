@@ -8,42 +8,43 @@ function roundMoney(n) {
   return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 }
 
-router.get('/', (req, res) => {
-  const db = getDb();
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const today = formatLocalDate();
   const targetDate = req.query.date ? String(req.query.date) : today;
   const targetMonth = req.query.month ? String(req.query.month) : targetDate.slice(0, 7);
 
-  // 1. Daily Sales Report (selected date + last 14 days trend)
-  const dailySummary = getDailySummaryData(db, targetDate).summary;
+  const dailySummary = (await getDailySummaryData(db, targetDate)).summary;
 
   const daily14Start = shiftLocalDate(-13);
-  const dailyVisitsSeries = db
-    .prepare(
-      `SELECT
-        visit_date AS date,
-        COUNT(*) AS customers,
-        COALESCE(SUM(final_amount), 0) AS totalSales,
-        COALESCE(SUM(amount_received), 0) AS amountReceived,
-        COALESCE(SUM(remaining_balance), 0) AS pending
-      FROM visits
-      WHERE visit_date >= ? AND visit_date <= ?
-      GROUP BY visit_date
-      ORDER BY visit_date ASC`
-    )
-    .all(daily14Start, today);
+  const [allVisits, allExpenses, totalUniqueCustomers] = await Promise.all([
+    db.collection('visits').find({}).toArray(),
+    db.collection('expenses').find({}).toArray(),
+    db.collection('customers').countDocuments(),
+  ]);
 
-  const dailyExpensesSeries = db
-    .prepare(
-      `SELECT expense_date AS date, COALESCE(SUM(amount), 0) AS expenses
-       FROM expenses
-       WHERE expense_date >= ? AND expense_date <= ?
-       GROUP BY expense_date`
-    )
-    .all(daily14Start, today);
+  // 1. Last 14 days trend
+  const visitByDay = new Map();
+  for (const v of allVisits) {
+    if (v.visit_date < daily14Start || v.visit_date > today) continue;
+    const cur = visitByDay.get(v.visit_date) || {
+      customers: 0,
+      totalSales: 0,
+      amountReceived: 0,
+      pending: 0,
+    };
+    cur.customers += 1;
+    cur.totalSales += Number(v.final_amount || 0);
+    cur.amountReceived += Number(v.amount_received || 0);
+    cur.pending += Number(v.remaining_balance || 0);
+    visitByDay.set(v.visit_date, cur);
+  }
 
-  const visitByDay = new Map(dailyVisitsSeries.map((r) => [r.date, r]));
-  const expByDay = new Map(dailyExpensesSeries.map((r) => [r.date, r.expenses]));
+  const expByDay = new Map();
+  for (const e of allExpenses) {
+    if (e.expense_date < daily14Start || e.expense_date > today) continue;
+    expByDay.set(e.expense_date, (expByDay.get(e.expense_date) || 0) + Number(e.amount || 0));
+  }
 
   const dailyTrend = [];
   for (let i = -13; i <= 0; i++) {
@@ -53,7 +54,7 @@ router.get('/', (req, res) => {
     const received = roundMoney(v ? v.amountReceived : 0);
     dailyTrend.push({
       date: d,
-      customers: v ? Number(v.customers) : 0,
+      customers: v ? v.customers : 0,
       totalSales: roundMoney(v ? v.totalSales : 0),
       amountReceived: received,
       pending: roundMoney(v ? v.pending : 0),
@@ -64,157 +65,170 @@ router.get('/', (req, res) => {
 
   // 2. Weekly Sales Report (last 7 days)
   const weekStart = shiftLocalDate(-6);
-  const weekAgg = db
-    .prepare(
-      `SELECT
-        COUNT(*) AS totalCustomers,
-        COALESCE(SUM(final_amount), 0) AS totalSales,
-        COALESCE(SUM(discount), 0) AS totalDiscounts,
-        COALESCE(SUM(amount_received), 0) AS amountReceived,
-        COALESCE(SUM(remaining_balance), 0) AS pending
-      FROM visits
-      WHERE visit_date >= ? AND visit_date <= ?`
-    )
-    .get(weekStart, today);
-  const weekExp = db
-    .prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE expense_date >= ? AND expense_date <= ?')
-    .get(weekStart, today).total;
+  const weekStats = {
+    totalCustomers: 0,
+    totalSales: 0,
+    totalDiscounts: 0,
+    amountReceived: 0,
+    pending: 0,
+  };
+  for (const v of allVisits) {
+    if (v.visit_date < weekStart || v.visit_date > today) continue;
+    weekStats.totalCustomers += 1;
+    weekStats.totalSales += Number(v.final_amount || 0);
+    weekStats.totalDiscounts += Number(v.discount || 0);
+    weekStats.amountReceived += Number(v.amount_received || 0);
+    weekStats.pending += Number(v.remaining_balance || 0);
+  }
+  const weekExp = allExpenses
+    .filter((e) => e.expense_date >= weekStart && e.expense_date <= today)
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
   const weeklyReport = {
     startDate: weekStart,
     endDate: today,
-    totalCustomers: Number(weekAgg.totalCustomers || 0),
-    totalSales: roundMoney(weekAgg.totalSales),
-    totalDiscounts: roundMoney(weekAgg.totalDiscounts),
-    amountReceived: roundMoney(weekAgg.amountReceived),
-    pending: roundMoney(weekAgg.pending),
+    totalCustomers: weekStats.totalCustomers,
+    totalSales: roundMoney(weekStats.totalSales),
+    totalDiscounts: roundMoney(weekStats.totalDiscounts),
+    amountReceived: roundMoney(weekStats.amountReceived),
+    pending: roundMoney(weekStats.pending),
     expenses: roundMoney(weekExp),
-    netProfit: roundMoney(weekAgg.amountReceived - weekExp),
+    netProfit: roundMoney(weekStats.amountReceived - weekExp),
     days: dailyTrend.slice(-7),
   };
 
-  // 3. Monthly Sales Report (selected month + last 6 months trend)
-  const monthAgg = db
-    .prepare(
-      `SELECT
-        COUNT(*) AS totalCustomers,
-        COALESCE(SUM(final_amount), 0) AS totalSales,
-        COALESCE(SUM(discount), 0) AS totalDiscounts,
-        COALESCE(SUM(amount_received), 0) AS amountReceived,
-        COALESCE(SUM(remaining_balance), 0) AS pending,
-        COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount_received ELSE 0 END), 0) AS cashReceived,
-        COALESCE(SUM(CASE WHEN payment_method = 'UPI' THEN amount_received ELSE 0 END), 0) AS upiReceived,
-        COALESCE(SUM(CASE WHEN payment_method = 'Card' THEN amount_received ELSE 0 END), 0) AS cardReceived
-      FROM visits
-      WHERE substr(visit_date, 1, 7) = ?`
-    )
-    .get(targetMonth);
+  // 3. Monthly Sales Report + last 6 months trend
+  const monthVisits = allVisits.filter((v) => String(v.visit_date || '').startsWith(targetMonth));
+  const monthExpenses = allExpenses.filter((e) =>
+    String(e.expense_date || '').startsWith(targetMonth)
+  );
 
-  const monthExpAgg = db
-    .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE substr(expense_date, 1, 7) = ?")
-    .get(targetMonth);
+  let monthTotalSales = 0;
+  let monthTotalDiscounts = 0;
+  let monthReceivedRaw = 0;
+  let monthPending = 0;
+  let cashReceived = 0;
+  let upiReceived = 0;
+  let cardReceived = 0;
+  const paymentMap = new Map();
 
-  const monthlyVisitsTrend = db
-    .prepare(
-      `SELECT
-        substr(visit_date, 1, 7) AS month,
-        COUNT(*) AS customers,
-        COALESCE(SUM(final_amount), 0) AS totalSales,
-        COALESCE(SUM(amount_received), 0) AS amountReceived
-      FROM visits
-      GROUP BY substr(visit_date, 1, 7)
-      ORDER BY month DESC
-      LIMIT 6`
-    )
-    .all()
-    .reverse();
+  for (const v of monthVisits) {
+    const finalAmt = Number(v.final_amount || 0);
+    const recv = Number(v.amount_received || 0);
+    monthTotalSales += finalAmt;
+    monthTotalDiscounts += Number(v.discount || 0);
+    monthReceivedRaw += recv;
+    monthPending += Number(v.remaining_balance || 0);
+    if (v.payment_method === 'Cash') cashReceived += recv;
+    else if (v.payment_method === 'UPI') upiReceived += recv;
+    else if (v.payment_method === 'Card') cardReceived += recv;
 
-  const monthlyExpTrend = db
-    .prepare(
-      `SELECT substr(expense_date, 1, 7) AS month, COALESCE(SUM(amount), 0) AS expenses
-       FROM expenses
-       GROUP BY substr(expense_date, 1, 7)`
-    )
-    .all();
-  const expByMonth = new Map(monthlyExpTrend.map((r) => [r.month, roundMoney(r.expenses)]));
-
-  const monthlyTrend = monthlyVisitsTrend.map((m) => {
-    const expenses = expByMonth.get(m.month) || 0;
-    const received = roundMoney(m.amountReceived);
-    return {
-      month: m.month,
-      customers: Number(m.customers),
-      totalSales: roundMoney(m.totalSales),
-      amountReceived: received,
-      expenses,
-      netProfit: roundMoney(received - expenses),
+    const pCur = paymentMap.get(v.payment_method) || {
+      method: v.payment_method,
+      visits: 0,
+      amountReceived: 0,
+      totalBilled: 0,
     };
-  });
+    pCur.visits += 1;
+    pCur.amountReceived += recv;
+    pCur.totalBilled += finalAmt;
+    paymentMap.set(v.payment_method, pCur);
+  }
 
-  // 4. Total Customers (all-time unique + visits)
-  const totalUniqueCustomers = db.prepare('SELECT COUNT(*) AS cnt FROM customers').get().cnt;
-  const totalAllTimeVisits = db.prepare('SELECT COUNT(*) AS cnt FROM visits').get().cnt;
+  const visitsByMonth = new Map();
+  for (const v of allVisits) {
+    const m = String(v.visit_date || '').slice(0, 7);
+    if (!m) continue;
+    const cur = visitsByMonth.get(m) || { month: m, customers: 0, totalSales: 0, amountReceived: 0 };
+    cur.customers += 1;
+    cur.totalSales += Number(v.final_amount || 0);
+    cur.amountReceived += Number(v.amount_received || 0);
+    visitsByMonth.set(m, cur);
+  }
 
-  // 5. Popular Services (for selected month, plus all-time fallback info)
-  const popularServices = db
-    .prepare(
-      `SELECT
-        vs.service_name AS serviceName,
-        SUM(vs.quantity) AS count,
-        COALESCE(SUM(vs.price * vs.quantity), 0) AS revenue
-      FROM visit_services vs
-      JOIN visits v ON v.id = vs.visit_id
-      WHERE substr(v.visit_date, 1, 7) = ?
-      GROUP BY vs.service_name
-      ORDER BY count DESC, revenue DESC
-      LIMIT 12`
-    )
-    .all(targetMonth)
-    .map((r) => ({
-      serviceName: r.serviceName,
-      count: Number(r.count),
-      revenue: roundMoney(r.revenue),
-    }));
+  const expByMonth = new Map();
+  for (const e of allExpenses) {
+    const m = String(e.expense_date || '').slice(0, 7);
+    if (!m) continue;
+    expByMonth.set(m, (expByMonth.get(m) || 0) + Number(e.amount || 0));
+  }
 
-  // 6. Payment Method Breakdown (selected month)
-  const paymentBreakdown = db
-    .prepare(
-      `SELECT
-        payment_method AS method,
-        COUNT(*) AS visits,
-        COALESCE(SUM(amount_received), 0) AS amountReceived,
-        COALESCE(SUM(final_amount), 0) AS totalBilled
-      FROM visits
-      WHERE substr(visit_date, 1, 7) = ?
-      GROUP BY payment_method
-      ORDER BY amountReceived DESC`
-    )
-    .all(targetMonth)
-    .map((r) => ({
-      method: r.method,
-      visits: Number(r.visits),
-      amountReceived: roundMoney(r.amountReceived),
-      totalBilled: roundMoney(r.totalBilled),
-    }));
+  const monthlyTrend = Array.from(visitsByMonth.values())
+    .sort((a, b) => b.month.localeCompare(a.month))
+    .slice(0, 6)
+    .reverse()
+    .map((m) => {
+      const expenses = roundMoney(expByMonth.get(m.month) || 0);
+      const received = roundMoney(m.amountReceived);
+      return {
+        month: m.month,
+        customers: m.customers,
+        totalSales: roundMoney(m.totalSales),
+        amountReceived: received,
+        expenses,
+        netProfit: roundMoney(received - expenses),
+      };
+    });
 
-  // 7. Monthly Expense Report by Category
-  const monthlyExpensesByCategory = db
-    .prepare(
-      `SELECT category, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
-       FROM expenses
-       WHERE substr(expense_date, 1, 7) = ?
-       GROUP BY category
-       ORDER BY total DESC`
-    )
-    .all(targetMonth)
-    .map((r) => ({
-      category: r.category,
-      count: Number(r.count),
-      total: roundMoney(r.total),
-    }));
+  // 4. Popular Services (selected month)
+  const monthVisitIds = monthVisits.map((v) => v.id);
+  const monthLineItems =
+    monthVisitIds.length > 0
+      ? await db
+          .collection('visit_services')
+          .find({ visit_id: { $in: monthVisitIds } })
+          .toArray()
+      : [];
 
-  const monthReceived = roundMoney(monthAgg.amountReceived);
-  const monthExpensesTotal = roundMoney(monthExpAgg.total);
+  const svcMap = new Map();
+  for (const line of monthLineItems) {
+    const cur = svcMap.get(line.service_name) || {
+      serviceName: line.service_name,
+      count: 0,
+      revenue: 0,
+    };
+    const qty = Number(line.quantity || 1);
+    cur.count += qty;
+    cur.revenue += Number(line.price || 0) * qty;
+    svcMap.set(line.service_name, cur);
+  }
+
+  const popularServices = Array.from(svcMap.values())
+    .map((s) => ({
+      serviceName: s.serviceName,
+      count: s.count,
+      revenue: roundMoney(s.revenue),
+    }))
+    .sort((a, b) => b.count - a.count || b.revenue - a.revenue)
+    .slice(0, 12);
+
+  // 5. Payment breakdown
+  const paymentBreakdown = Array.from(paymentMap.values())
+    .map((p) => ({
+      method: p.method,
+      visits: p.visits,
+      amountReceived: roundMoney(p.amountReceived),
+      totalBilled: roundMoney(p.totalBilled),
+    }))
+    .sort((a, b) => b.amountReceived - a.amountReceived);
+
+  // 6. Monthly expenses by category
+  const expCatMap = new Map();
+  for (const e of monthExpenses) {
+    const cur = expCatMap.get(e.category) || { category: e.category, count: 0, total: 0 };
+    cur.count += 1;
+    cur.total += Number(e.amount || 0);
+    expCatMap.set(e.category, cur);
+  }
+
+  const monthlyExpensesByCategory = Array.from(expCatMap.values())
+    .map((c) => ({ category: c.category, count: c.count, total: roundMoney(c.total) }))
+    .sort((a, b) => b.total - a.total);
+
+  const monthReceived = roundMoney(monthReceivedRaw);
+  const monthExpensesTotal = roundMoney(
+    monthExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0)
+  );
 
   res.json({
     date: targetDate,
@@ -227,21 +241,21 @@ router.get('/', (req, res) => {
     weeklyReport,
     monthlyReport: {
       month: targetMonth,
-      totalCustomers: Number(monthAgg.totalCustomers || 0),
-      totalSales: roundMoney(monthAgg.totalSales),
-      totalDiscounts: roundMoney(monthAgg.totalDiscounts),
+      totalCustomers: monthVisits.length,
+      totalSales: roundMoney(monthTotalSales),
+      totalDiscounts: roundMoney(monthTotalDiscounts),
       amountReceived: monthReceived,
-      pending: roundMoney(monthAgg.pending),
-      cashReceived: roundMoney(monthAgg.cashReceived),
-      upiReceived: roundMoney(monthAgg.upiReceived),
-      cardReceived: roundMoney(monthAgg.cardReceived),
+      pending: roundMoney(monthPending),
+      cashReceived: roundMoney(cashReceived),
+      upiReceived: roundMoney(upiReceived),
+      cardReceived: roundMoney(cardReceived),
       expenses: monthExpensesTotal,
       netProfit: roundMoney(monthReceived - monthExpensesTotal),
       trend: monthlyTrend,
     },
     customerStats: {
-      totalUniqueCustomers: Number(totalUniqueCustomers),
-      totalAllTimeVisits: Number(totalAllTimeVisits),
+      totalUniqueCustomers,
+      totalAllTimeVisits: allVisits.length,
     },
     popularServices,
     paymentBreakdown,

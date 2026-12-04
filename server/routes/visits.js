@@ -1,13 +1,24 @@
 import { Router } from 'express';
-import { formatLocalDate, getDb } from '../db.js';
+import {
+  formatLocalDate,
+  formatLocalDateTime,
+  getDb,
+  getNextSequence,
+  stripId,
+  stripIds,
+} from '../db.js';
 
 const router = Router();
 
 const VALID_METHODS = new Set(['Cash', 'UPI', 'Card']);
 const VALID_STATUSES = new Set(['Paid', 'Partially Paid', 'Unpaid']);
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function roundMoney(val) {
-  return Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+  return Math.round((Number(val || 0) + Number.EPSILON) * 100) / 100;
 }
 
 function validateAndComputeVisit(body) {
@@ -116,265 +127,280 @@ function validateAndComputeVisit(body) {
   };
 }
 
-function hydrateVisits(db, visits) {
+async function hydrateVisits(db, visits) {
   if (visits.length === 0) return [];
   const visitIds = visits.map((v) => v.id);
-  const placeholders = visitIds.map(() => '?').join(',');
 
-  const serviceRows = db
-    .prepare(`SELECT * FROM visit_services WHERE visit_id IN (${placeholders}) ORDER BY id ASC`)
-    .all(...visitIds);
-  const paymentRows = db
-    .prepare(`SELECT * FROM payments WHERE visit_id IN (${placeholders}) ORDER BY id ASC`)
-    .all(...visitIds);
+  const [serviceRows, paymentRows] = await Promise.all([
+    db.collection('visit_services').find({ visit_id: { $in: visitIds } }).sort({ id: 1 }).toArray(),
+    db.collection('payments').find({ visit_id: { $in: visitIds } }).sort({ id: 1 }).toArray(),
+  ]);
 
   const svcByVisit = new Map();
-  for (const row of serviceRows) {
+  for (const row of stripIds(serviceRows)) {
     if (!svcByVisit.has(row.visit_id)) svcByVisit.set(row.visit_id, []);
     svcByVisit.get(row.visit_id).push(row);
   }
 
   const payByVisit = new Map();
-  for (const row of paymentRows) {
+  for (const row of stripIds(paymentRows)) {
     if (!payByVisit.has(row.visit_id)) payByVisit.set(row.visit_id, []);
     payByVisit.get(row.visit_id).push(row);
   }
 
-  return visits.map((v) => ({
+  return stripIds(visits).map((v) => ({
     ...v,
     services: svcByVisit.get(v.id) || [],
     payments: payByVisit.get(v.id) || [],
   }));
 }
 
-export function getDailySummaryData(db, targetDate) {
+export async function getDailySummaryData(db, targetDate) {
   const date = targetDate || formatLocalDate();
 
-  const agg = db
-    .prepare(
-      `SELECT
-        COUNT(*) AS totalCustomers,
-        COALESCE(SUM(subtotal), 0) AS totalGrossSales,
-        COALESCE(SUM(discount), 0) AS totalDiscounts,
-        COALESCE(SUM(final_amount), 0) AS totalSales,
-        COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount_received ELSE 0 END), 0) AS totalCashReceived,
-        COALESCE(SUM(CASE WHEN payment_method = 'UPI' THEN amount_received ELSE 0 END), 0) AS totalUpiReceived,
-        COALESCE(SUM(CASE WHEN payment_method = 'Card' THEN amount_received ELSE 0 END), 0) AS totalCardReceived,
-        COALESCE(SUM(amount_received), 0) AS totalAmountReceived,
-        COALESCE(SUM(remaining_balance), 0) AS totalPending
-      FROM visits
-      WHERE visit_date = ?`
-    )
-    .get(date);
+  const [rawVisits, rawExpenses] = await Promise.all([
+    db.collection('visits').find({ visit_date: date }).sort({ visit_time: 1, entry_number: 1 }).toArray(),
+    db.collection('expenses').find({ expense_date: date }).sort({ id: -1 }).toArray(),
+  ]);
 
-  const expAgg = db
-    .prepare('SELECT COALESCE(SUM(amount), 0) AS totalExpenses FROM expenses WHERE expense_date = ?')
-    .get(date);
+  let totalGrossSales = 0;
+  let totalDiscounts = 0;
+  let totalSales = 0;
+  let totalCashReceived = 0;
+  let totalUpiReceived = 0;
+  let totalCardReceived = 0;
+  let totalAmountReceived = 0;
+  let totalPending = 0;
 
-  const totalAmountReceived = roundMoney(agg.totalAmountReceived);
-  const totalExpenses = roundMoney(expAgg.totalExpenses);
-  const netProfit = roundMoney(totalAmountReceived - totalExpenses);
+  for (const v of rawVisits) {
+    totalGrossSales += Number(v.subtotal || 0);
+    totalDiscounts += Number(v.discount || 0);
+    totalSales += Number(v.final_amount || 0);
+    const received = Number(v.amount_received || 0);
+    totalAmountReceived += received;
+    if (v.payment_method === 'Cash') totalCashReceived += received;
+    else if (v.payment_method === 'UPI') totalUpiReceived += received;
+    else if (v.payment_method === 'Card') totalCardReceived += received;
+    totalPending += Number(v.remaining_balance || 0);
+  }
 
-  const visits = hydrateVisits(
-    db,
-    db
-      .prepare('SELECT * FROM visits WHERE visit_date = ? ORDER BY visit_time ASC, entry_number ASC')
-      .all(date)
+  const totalExpenses = roundMoney(
+    rawExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0)
   );
-  const expenses = db
-    .prepare('SELECT * FROM expenses WHERE expense_date = ? ORDER BY id DESC')
-    .all(date);
+  const roundedReceived = roundMoney(totalAmountReceived);
+  const netProfit = roundMoney(roundedReceived - totalExpenses);
 
   return {
     date,
     summary: {
-      totalCustomers: Number(agg.totalCustomers || 0),
-      totalGrossSales: roundMoney(agg.totalGrossSales),
-      totalDiscounts: roundMoney(agg.totalDiscounts),
-      totalSales: roundMoney(agg.totalSales),
-      totalCashReceived: roundMoney(agg.totalCashReceived),
-      totalUpiReceived: roundMoney(agg.totalUpiReceived),
-      totalCardReceived: roundMoney(agg.totalCardReceived),
-      totalAmountReceived,
-      totalPending: roundMoney(agg.totalPending),
+      totalCustomers: rawVisits.length,
+      totalGrossSales: roundMoney(totalGrossSales),
+      totalDiscounts: roundMoney(totalDiscounts),
+      totalSales: roundMoney(totalSales),
+      totalCashReceived: roundMoney(totalCashReceived),
+      totalUpiReceived: roundMoney(totalUpiReceived),
+      totalCardReceived: roundMoney(totalCardReceived),
+      totalAmountReceived: roundedReceived,
+      totalPending: roundMoney(totalPending),
       totalExpenses,
       netProfit,
     },
-    visits,
-    expenses,
+    visits: await hydrateVisits(db, rawVisits),
+    expenses: stripIds(rawExpenses),
   };
 }
 
-function upsertCustomerForVisit(db, name, mobile) {
+async function upsertCustomerForVisit(db, name, mobile) {
   if (mobile) {
-    const existing = db.prepare('SELECT * FROM customers WHERE mobile = ?').get(mobile);
+    const existing = await db.collection('customers').findOne({ mobile });
     if (existing) {
-      db.prepare("UPDATE customers SET name = ?, updated_at = datetime('now', 'localtime') WHERE id = ?").run(
-        name,
-        existing.id
+      await db.collection('customers').updateOne(
+        { id: existing.id },
+        { $set: { name, updated_at: formatLocalDateTime() } }
       );
       return existing.id;
     }
+  } else {
+    const existingByName = await db.collection('customers').findOne({
+      name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+      mobile: '',
+    });
+    if (existingByName) return existingByName.id;
   }
-  const existingByName = !mobile
-    ? db.prepare("SELECT * FROM customers WHERE LOWER(name) = LOWER(?) AND mobile = ''").get(name)
-    : null;
-  if (existingByName) return existingByName.id;
 
-  const res = db
-    .prepare('INSERT INTO customers (name, mobile, notes, is_sample) VALUES (?, ?, ?, 0)')
-    .run(name, mobile, '');
-  return Number(res.lastInsertRowid);
+  const id = await getNextSequence(db, 'customers');
+  const now = formatLocalDateTime();
+  await db.collection('customers').insertOne({
+    id,
+    name,
+    mobile,
+    notes: '',
+    is_sample: 0,
+    created_at: now,
+    updated_at: now,
+  });
+  return id;
 }
 
-router.get('/summary', (req, res) => {
+async function replaceVisitLineItems(db, visitId, services) {
+  await db.collection('visit_services').deleteMany({ visit_id: visitId });
+
+  for (const item of services) {
+    let svcId = item.serviceId;
+    if (!svcId && item.saveToCatalog) {
+      const existingSvc = await db.collection('services').findOne({
+        name: { $regex: `^${escapeRegex(item.serviceName)}$`, $options: 'i' },
+      });
+      if (existingSvc) {
+        svcId = existingSvc.id;
+      } else {
+        svcId = await getNextSequence(db, 'services');
+        await db.collection('services').insertOne({
+          id: svcId,
+          name: item.serviceName,
+          category: item.category,
+          price: item.price,
+          is_active: 1,
+          is_sample: 0,
+          created_at: formatLocalDateTime(),
+        });
+      }
+    }
+
+    const lineId = await getNextSequence(db, 'visit_services');
+    await db.collection('visit_services').insertOne({
+      id: lineId,
+      visit_id: visitId,
+      service_id: svcId,
+      service_name: item.serviceName,
+      price: item.price,
+      quantity: item.quantity,
+    });
+  }
+}
+
+router.get('/summary', async (req, res) => {
   const date = req.query.date ? String(req.query.date) : formatLocalDate();
-  const db = getDb();
-  res.json(getDailySummaryData(db, date));
+  const db = await getDb();
+  res.json(await getDailySummaryData(db, date));
 });
 
-router.get('/', (req, res) => {
-  const db = getDb();
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const { date, all, search, paymentMethod, paymentStatus } = req.query;
 
-  const conditions = [];
-  const params = [];
-
+  const filter = {};
   if (all !== 'true') {
-    const targetDate = date ? String(date) : formatLocalDate();
-    conditions.push('v.visit_date = ?');
-    params.push(targetDate);
+    filter.visit_date = date ? String(date) : formatLocalDate();
   }
-
   if (paymentMethod && paymentMethod !== 'All') {
-    conditions.push('v.payment_method = ?');
-    params.push(String(paymentMethod));
+    filter.payment_method = String(paymentMethod);
   }
-
   if (paymentStatus && paymentStatus !== 'All') {
-    conditions.push('v.payment_status = ?');
-    params.push(String(paymentStatus));
+    filter.payment_status = String(paymentStatus);
   }
 
   if (search && String(search).trim()) {
-    const q = `%${String(search).trim().toLowerCase()}%`;
-    conditions.push(`(
-      LOWER(v.customer_name) LIKE ? OR
-      LOWER(v.customer_mobile) LIKE ? OR
-      CAST(v.entry_number AS TEXT) LIKE ? OR
-      LOWER(v.notes) LIKE ? OR
-      EXISTS (
-        SELECT 1 FROM visit_services vs
-        WHERE vs.visit_id = v.id AND LOWER(vs.service_name) LIKE ?
-      )
-    )`);
-    params.push(q, q, q, q, q);
+    const rawSearch = String(search).trim();
+    const qRegex = { $regex: escapeRegex(rawSearch), $options: 'i' };
+    const matchingLineVisitIds = await db
+      .collection('visit_services')
+      .distinct('visit_id', { service_name: qRegex });
+
+    const orClauses = [
+      { customer_name: qRegex },
+      { customer_mobile: qRegex },
+      { notes: qRegex },
+    ];
+    if (/^\d+$/.test(rawSearch)) {
+      orClauses.push({ entry_number: Number(rawSearch) });
+    }
+    if (matchingLineVisitIds.length > 0) {
+      orClauses.push({ id: { $in: matchingLineVisitIds } });
+    }
+    filter.$or = orClauses;
   }
 
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const visits = db
-    .prepare(`SELECT v.* FROM visits v ${whereClause} ORDER BY v.visit_date DESC, v.visit_time DESC, v.entry_number DESC`)
-    .all(...params);
+  const visits = await db
+    .collection('visits')
+    .find(filter)
+    .sort({ visit_date: -1, visit_time: -1, entry_number: -1 })
+    .toArray();
 
-  res.json({ visits: hydrateVisits(db, visits) });
+  res.json({ visits: await hydrateVisits(db, visits) });
 });
 
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const visit = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
+  const db = await getDb();
+  const visit = await db.collection('visits').findOne({ id });
   if (!visit) {
     return res.status(404).json({ error: 'Customer entry not found.' });
   }
-  const [hydrated] = hydrateVisits(db, [visit]);
+  const [hydrated] = await hydrateVisits(db, [visit]);
   res.json({ visit: hydrated });
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const parsed = validateAndComputeVisit(req.body || {});
   if (parsed.error) {
     return res.status(400).json({ error: parsed.error });
   }
 
   const v = parsed.data;
-  const db = getDb();
+  const db = await getDb();
 
-  db.exec('BEGIN');
-  try {
-    const customerId = upsertCustomerForVisit(db, v.customerName, v.customerMobile);
-    const nextEntry =
-      (db.prepare('SELECT COALESCE(MAX(entry_number), 100) AS max_no FROM visits').get().max_no) + 1;
+  const customerId = await upsertCustomerForVisit(db, v.customerName, v.customerMobile);
+  const visitId = await getNextSequence(db, 'visits');
+  const entryNumber = await getNextSequence(db, 'entry_number');
+  const now = formatLocalDateTime();
 
-    const visitRes = db
-      .prepare(
-        `INSERT INTO visits (
-          entry_number, customer_id, customer_name, customer_mobile,
-          visit_date, visit_time, subtotal, discount, final_amount,
-          payment_method, payment_status, amount_received, remaining_balance, notes, is_sample
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        nextEntry,
-        customerId,
-        v.customerName,
-        v.customerMobile,
-        v.visitDate,
-        v.visitTime,
-        v.subtotal,
-        v.discount,
-        v.finalAmount,
-        v.paymentMethod,
-        v.paymentStatus,
-        v.amountReceived,
-        v.remainingBalance,
-        v.notes
-      );
-    const visitId = Number(visitRes.lastInsertRowid);
+  const visitDoc = {
+    id: visitId,
+    entry_number: entryNumber,
+    customer_id: customerId,
+    customer_name: v.customerName,
+    customer_mobile: v.customerMobile,
+    visit_date: v.visitDate,
+    visit_time: v.visitTime,
+    subtotal: v.subtotal,
+    discount: v.discount,
+    final_amount: v.finalAmount,
+    payment_method: v.paymentMethod,
+    payment_status: v.paymentStatus,
+    amount_received: v.amountReceived,
+    remaining_balance: v.remainingBalance,
+    notes: v.notes,
+    is_sample: 0,
+    created_at: now,
+    updated_at: now,
+  };
 
-    const insertSvc = db.prepare(
-      'INSERT INTO visit_services (visit_id, service_id, service_name, price, quantity) VALUES (?, ?, ?, ?, ?)'
-    );
-    const upsertCatalog = db.prepare(
-      'INSERT INTO services (name, category, price, is_active, is_sample) VALUES (?, ?, ?, 1, 0)'
-    );
+  await db.collection('visits').insertOne(visitDoc);
+  await replaceVisitLineItems(db, visitId, v.services);
 
-    for (const item of v.services) {
-      let svcId = item.serviceId;
-      if (!svcId && item.saveToCatalog) {
-        const existingSvc = db
-          .prepare('SELECT id FROM services WHERE LOWER(name) = LOWER(?)')
-          .get(item.serviceName);
-        if (existingSvc) {
-          svcId = existingSvc.id;
-        } else {
-          const catRes = upsertCatalog.run(item.serviceName, item.category, item.price);
-          svcId = Number(catRes.lastInsertRowid);
-        }
-      }
-      insertSvc.run(visitId, svcId, item.serviceName, item.price, item.quantity);
-    }
-
-    if (v.amountReceived > 0) {
-      db.prepare(
-        'INSERT INTO payments (visit_id, amount, payment_method, payment_date, note, is_sample) VALUES (?, ?, ?, ?, ?, 0)'
-      ).run(visitId, v.amountReceived, v.paymentMethod, v.visitDate, 'Initial entry payment');
-    }
-
-    db.exec('COMMIT');
-
-    const created = db.prepare('SELECT * FROM visits WHERE id = ?').get(visitId);
-    const [hydrated] = hydrateVisits(db, [created]);
-    res.status(201).json({ visit: hydrated });
-  } catch (err) {
-    db.exec('ROLLBACK');
-    res.status(500).json({ error: err.message || 'Failed to save customer entry.' });
+  if (v.amountReceived > 0) {
+    const payId = await getNextSequence(db, 'payments');
+    await db.collection('payments').insertOne({
+      id: payId,
+      visit_id: visitId,
+      amount: v.amountReceived,
+      payment_method: v.paymentMethod,
+      payment_date: v.visitDate,
+      note: 'Initial entry payment',
+      is_sample: 0,
+      created_at: now,
+    });
   }
+
+  const [hydrated] = await hydrateVisits(db, [visitDoc]);
+  res.status(201).json({ visit: hydrated });
 });
 
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('visits').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Customer entry not found.' });
   }
@@ -385,84 +411,58 @@ router.put('/:id', (req, res) => {
   }
 
   const v = parsed.data;
+  const customerId = await upsertCustomerForVisit(db, v.customerName, v.customerMobile);
+  const now = formatLocalDateTime();
 
-  db.exec('BEGIN');
-  try {
-    const customerId = upsertCustomerForVisit(db, v.customerName, v.customerMobile);
-
-    db.prepare(
-      `UPDATE visits SET
-        customer_id = ?, customer_name = ?, customer_mobile = ?,
-        visit_date = ?, visit_time = ?, subtotal = ?, discount = ?, final_amount = ?,
-        payment_method = ?, payment_status = ?, amount_received = ?, remaining_balance = ?,
-        notes = ?, is_sample = 0, updated_at = datetime('now', 'localtime')
-      WHERE id = ?`
-    ).run(
-      customerId,
-      v.customerName,
-      v.customerMobile,
-      v.visitDate,
-      v.visitTime,
-      v.subtotal,
-      v.discount,
-      v.finalAmount,
-      v.paymentMethod,
-      v.paymentStatus,
-      v.amountReceived,
-      v.remainingBalance,
-      v.notes,
-      id
-    );
-
-    // Replace line items cleanly so edits never duplicate services
-    db.prepare('DELETE FROM visit_services WHERE visit_id = ?').run(id);
-    const insertSvc = db.prepare(
-      'INSERT INTO visit_services (visit_id, service_id, service_name, price, quantity) VALUES (?, ?, ?, ?, ?)'
-    );
-    const upsertCatalog = db.prepare(
-      'INSERT INTO services (name, category, price, is_active, is_sample) VALUES (?, ?, ?, 1, 0)'
-    );
-
-    for (const item of v.services) {
-      let svcId = item.serviceId;
-      if (!svcId && item.saveToCatalog) {
-        const existingSvc = db
-          .prepare('SELECT id FROM services WHERE LOWER(name) = LOWER(?)')
-          .get(item.serviceName);
-        if (existingSvc) {
-          svcId = existingSvc.id;
-        } else {
-          const catRes = upsertCatalog.run(item.serviceName, item.category, item.price);
-          svcId = Number(catRes.lastInsertRowid);
-        }
-      }
-      insertSvc.run(id, svcId, item.serviceName, item.price, item.quantity);
+  await db.collection('visits').updateOne(
+    { id },
+    {
+      $set: {
+        customer_id: customerId,
+        customer_name: v.customerName,
+        customer_mobile: v.customerMobile,
+        visit_date: v.visitDate,
+        visit_time: v.visitTime,
+        subtotal: v.subtotal,
+        discount: v.discount,
+        final_amount: v.finalAmount,
+        payment_method: v.paymentMethod,
+        payment_status: v.paymentStatus,
+        amount_received: v.amountReceived,
+        remaining_balance: v.remainingBalance,
+        notes: v.notes,
+        is_sample: 0,
+        updated_at: now,
+      },
     }
+  );
 
-    // Replace payment ledger cleanly on edit to guarantee zero duplicate calculations
-    db.prepare('DELETE FROM payments WHERE visit_id = ?').run(id);
-    if (v.amountReceived > 0) {
-      db.prepare(
-        'INSERT INTO payments (visit_id, amount, payment_method, payment_date, note, is_sample) VALUES (?, ?, ?, ?, ?, 0)'
-      ).run(id, v.amountReceived, v.paymentMethod, v.visitDate, 'Updated visit payment');
-    }
-
-    db.exec('COMMIT');
-
-    const updated = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
-    const [hydrated] = hydrateVisits(db, [updated]);
-    res.json({ visit: hydrated });
-  } catch (err) {
-    db.exec('ROLLBACK');
-    res.status(500).json({ error: err.message || 'Failed to update customer entry.' });
+  await replaceVisitLineItems(db, id, v.services);
+  await db.collection('payments').deleteMany({ visit_id: id });
+  if (v.amountReceived > 0) {
+    const payId = await getNextSequence(db, 'payments');
+    await db.collection('payments').insertOne({
+      id: payId,
+      visit_id: id,
+      amount: v.amountReceived,
+      payment_method: v.paymentMethod,
+      payment_date: v.visitDate,
+      note: 'Updated visit payment',
+      is_sample: 0,
+      created_at: now,
+    });
   }
+
+  const updated = await db.collection('visits').findOne({ id });
+  const [hydrated] = await hydrateVisits(db, [updated]);
+  res.json({ visit: hydrated });
 });
 
-router.post('/:id/collect-payment', (req, res) => {
+router.post('/:id/collect-payment', async (req, res) => {
   const id = Number(req.params.id);
   const { amount, paymentMethod, note = 'Pending balance collected' } = req.body || {};
-  const db = getDb();
-  const visit = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
+  const db = await getDb();
+  const visit = await db.collection('visits').findOne({ id });
   if (!visit) {
     return res.status(404).json({ error: 'Customer entry not found.' });
   }
@@ -481,39 +481,52 @@ router.post('/:id/collect-payment', (req, res) => {
   const nextReceived = roundMoney(visit.amount_received + payAmount);
   const nextRemaining = roundMoney(Math.max(0, visit.final_amount - nextReceived));
   const nextStatus = nextRemaining === 0 ? 'Paid' : 'Partially Paid';
+  const now = formatLocalDateTime();
 
-  db.exec('BEGIN');
-  try {
-    db.prepare(
-      `UPDATE visits SET
-        amount_received = ?, remaining_balance = ?, payment_status = ?,
-        payment_method = ?, updated_at = datetime('now', 'localtime')
-      WHERE id = ?`
-    ).run(nextReceived, nextRemaining, nextStatus, method, id);
+  await db.collection('visits').updateOne(
+    { id },
+    {
+      $set: {
+        amount_received: nextReceived,
+        remaining_balance: nextRemaining,
+        payment_status: nextStatus,
+        payment_method: method,
+        updated_at: now,
+      },
+    }
+  );
 
-    db.prepare(
-      'INSERT INTO payments (visit_id, amount, payment_method, payment_date, note, is_sample) VALUES (?, ?, ?, ?, ?, 0)'
-    ).run(id, payAmount, method, formatLocalDate(), String(note || 'Balance collected').trim());
+  const payId = await getNextSequence(db, 'payments');
+  await db.collection('payments').insertOne({
+    id: payId,
+    visit_id: id,
+    amount: payAmount,
+    payment_method: method,
+    payment_date: formatLocalDate(),
+    note: String(note || 'Balance collected').trim(),
+    is_sample: 0,
+    created_at: now,
+  });
 
-    db.exec('COMMIT');
-    const updated = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
-    const [hydrated] = hydrateVisits(db, [updated]);
-    res.json({ visit: hydrated });
-  } catch (err) {
-    db.exec('ROLLBACK');
-    res.status(500).json({ error: err.message || 'Failed to collect payment.' });
-  }
+  const updated = await db.collection('visits').findOne({ id });
+  const [hydrated] = await hydrateVisits(db, [updated]);
+  res.json({ visit: hydrated });
 });
 
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM visits WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('visits').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Customer entry not found.' });
   }
 
-  db.prepare('DELETE FROM visits WHERE id = ?').run(id);
+  await Promise.all([
+    db.collection('visit_services').deleteMany({ visit_id: id }),
+    db.collection('payments').deleteMany({ visit_id: id }),
+    db.collection('visits').deleteOne({ id }),
+  ]);
+
   res.json({ ok: true, deletedId: id });
 });
 

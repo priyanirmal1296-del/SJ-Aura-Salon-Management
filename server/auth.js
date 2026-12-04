@@ -4,20 +4,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+const DATA_DIR =
+  process.env.DATA_DIR ||
+  (process.env.VERCEL ? path.join('/tmp', 'sj-aura-data') : path.join(__dirname, '..', 'data'));
 const SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
 
 function getAuthSecret() {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.length >= 16) {
     return process.env.AUTH_SECRET;
   }
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(SECRET_FILE)) {
-    return fs.readFileSync(SECRET_FILE, 'utf8').trim();
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(SECRET_FILE)) {
+      return fs.readFileSync(SECRET_FILE, 'utf8').trim();
+    }
+    const secret = crypto.randomBytes(48).toString('hex');
+    fs.writeFileSync(SECRET_FILE, secret, { mode: 0o600 });
+    return secret;
+  } catch {
+    return crypto.randomBytes(48).toString('hex');
   }
-  const secret = crypto.randomBytes(48).toString('hex');
-  fs.writeFileSync(SECRET_FILE, secret, { mode: 0o600 });
-  return secret;
 }
 
 const AUTH_SECRET = getAuthSecret();

@@ -1,12 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import 'dotenv/config';
+import { MongoClient } from 'mongodb';
 import { hashPassword } from './auth.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'sj_aura.db');
 
 export function formatLocalDate(date = new Date()) {
   const y = date.getFullYear();
@@ -15,10 +9,27 @@ export function formatLocalDate(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
+export function formatLocalDateTime(date = new Date()) {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${formatLocalDate(date)} ${hh}:${mm}:${ss}`;
+}
+
 export function shiftLocalDate(daysOffset) {
   const d = new Date();
   d.setDate(d.getDate() + daysOffset);
   return formatLocalDate(d);
+}
+
+export function stripId(doc) {
+  if (!doc) return null;
+  const { _id, ...rest } = doc;
+  return rest;
+}
+
+export function stripIds(docs = []) {
+  return docs.map(stripId);
 }
 
 const DEFAULT_SERVICES = [
@@ -38,188 +49,160 @@ const DEFAULT_SERVICES = [
   { name: 'Other Services', category: 'Other', price: 500 },
 ];
 
-let dbInstance = null;
+const cachedConnections = new Map();
 
-export function getDb() {
-  if (dbInstance) return dbInstance;
+export async function getNextSequence(db, name) {
+  const res = await db.collection('counters').findOneAndUpdate(
+    { _id: name },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  return Number(res.seq);
+}
 
-  if (DB_PATH !== ':memory:') {
-    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+async function ensureCounterBase(db, name, minVal) {
+  const existing = await db.collection('counters').findOne({ _id: name });
+  if (!existing) {
+    await db.collection('counters').insertOne({ _id: name, seq: minVal });
+  } else if (Number(existing.seq) < minVal) {
+    await db.collection('counters').updateOne({ _id: name }, { $set: { seq: minVal } });
+  }
+}
+
+export async function getDb() {
+  const uri = process.env.MONGODB_URI;
+  if (!uri) {
+    throw new Error('MONGODB_URI is not configured. Add it to .env or environment variables.');
   }
 
-  const db = new DatabaseSync(DB_PATH);
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
+  const dbName = process.env.MONGODB_DB_NAME || 'sj_aura';
+  const cacheKey = `${uri}::${dbName}`;
 
-  initSchema(db);
-  ensureDefaults(db);
+  if (!cachedConnections.has(cacheKey)) {
+    const promise = (async () => {
+      const client = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 10000,
+      });
+      await client.connect();
+      const db = client.db(dbName);
+      await initSchema(db);
+      await ensureDefaults(db);
+      return { client, db };
+    })().catch((err) => {
+      cachedConnections.delete(cacheKey);
+      throw err;
+    });
 
-  dbInstance = db;
+    cachedConnections.set(cacheKey, promise);
+  }
+
+  const { db } = await cachedConnections.get(cacheKey);
   return db;
 }
 
-export function closeDb() {
-  if (dbInstance) {
-    dbInstance.close();
-    dbInstance = null;
+export async function closeDb() {
+  for (const [, promise] of cachedConnections) {
+    try {
+      const { client } = await promise;
+      await client.close();
+    } catch {
+      // Ignore close errors during test teardown.
+    }
   }
+  cachedConnections.clear();
 }
 
-function initSchema(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE,
-      display_name TEXT NOT NULL DEFAULT 'Salon Owner',
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'owner',
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE TABLE IF NOT EXISTS salon_settings (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      salon_name TEXT NOT NULL DEFAULT 'SJ Aura',
-      tagline TEXT NOT NULL DEFAULT 'Beauty, Elegance & Care',
-      phone TEXT NOT NULL DEFAULT '',
-      address TEXT NOT NULL DEFAULT '',
-      gst_number TEXT NOT NULL DEFAULT '',
-      currency_symbol TEXT NOT NULL DEFAULT '₹',
-      sample_initialized INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE TABLE IF NOT EXISTS services (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      category TEXT NOT NULL DEFAULT 'Other',
-      price REAL NOT NULL CHECK (price >= 0),
-      is_active INTEGER NOT NULL DEFAULT 1,
-      is_sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE TABLE IF NOT EXISTS customers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      mobile TEXT NOT NULL,
-      notes TEXT NOT NULL DEFAULT '',
-      is_sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_mobile_unique
-      ON customers(mobile) WHERE mobile <> '';
-    CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name);
-
-    CREATE TABLE IF NOT EXISTS visits (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      entry_number INTEGER NOT NULL UNIQUE,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
-      customer_name TEXT NOT NULL,
-      customer_mobile TEXT NOT NULL,
-      visit_date TEXT NOT NULL,
-      visit_time TEXT NOT NULL,
-      subtotal REAL NOT NULL CHECK (subtotal >= 0),
-      discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
-      final_amount REAL NOT NULL CHECK (final_amount >= 0),
-      payment_method TEXT NOT NULL CHECK (payment_method IN ('Cash', 'UPI', 'Card')),
-      payment_status TEXT NOT NULL CHECK (payment_status IN ('Paid', 'Partially Paid', 'Unpaid')),
-      amount_received REAL NOT NULL DEFAULT 0 CHECK (amount_received >= 0),
-      remaining_balance REAL NOT NULL DEFAULT 0 CHECK (remaining_balance >= 0),
-      notes TEXT NOT NULL DEFAULT '',
-      is_sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-      CHECK (amount_received <= final_amount)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_visits_date ON visits(visit_date DESC, visit_time DESC);
-    CREATE INDEX IF NOT EXISTS idx_visits_customer ON visits(customer_id);
-
-    CREATE TABLE IF NOT EXISTS visit_services (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      visit_id INTEGER NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
-      service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
-      service_name TEXT NOT NULL,
-      price REAL NOT NULL CHECK (price >= 0),
-      quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_visit_services_visit ON visit_services(visit_id);
-
-    CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      visit_id INTEGER NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
-      amount REAL NOT NULL CHECK (amount >= 0),
-      payment_method TEXT NOT NULL CHECK (payment_method IN ('Cash', 'UPI', 'Card')),
-      payment_date TEXT NOT NULL,
-      note TEXT NOT NULL DEFAULT '',
-      is_sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_payments_visit ON payments(visit_id);
-
-    CREATE TABLE IF NOT EXISTS expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      amount REAL NOT NULL CHECK (amount > 0),
-      expense_date TEXT NOT NULL,
-      category TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      is_sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date DESC);
-  `);
+async function initSchema(db) {
+  await Promise.all([
+    db.collection('users').createIndex({ id: 1 }, { unique: true }),
+    db.collection('users').createIndex({ username: 1 }, { unique: true }),
+    db.collection('salon_settings').createIndex({ id: 1 }, { unique: true }),
+    db.collection('services').createIndex({ id: 1 }, { unique: true }),
+    db.collection('services').createIndex({ name: 1 }, { unique: true }),
+    db.collection('customers').createIndex({ id: 1 }, { unique: true }),
+    db.collection('customers').createIndex(
+      { mobile: 1 },
+      { unique: true, partialFilterExpression: { mobile: { $gt: '' } } }
+    ),
+    db.collection('customers').createIndex({ name: 1 }),
+    db.collection('visits').createIndex({ id: 1 }, { unique: true }),
+    db.collection('visits').createIndex({ entry_number: 1 }, { unique: true }),
+    db.collection('visits').createIndex({ visit_date: -1, visit_time: -1 }),
+    db.collection('visits').createIndex({ customer_id: 1 }),
+    db.collection('visit_services').createIndex({ id: 1 }, { unique: true }),
+    db.collection('visit_services').createIndex({ visit_id: 1 }),
+    db.collection('payments').createIndex({ id: 1 }, { unique: true }),
+    db.collection('payments').createIndex({ visit_id: 1 }),
+    db.collection('expenses').createIndex({ id: 1 }, { unique: true }),
+    db.collection('expenses').createIndex({ expense_date: -1 }),
+  ]);
 }
 
-function ensureDefaults(db) {
-  const userCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
+async function ensureDefaults(db) {
+  await ensureCounterBase(db, 'entry_number', 100);
+
+  const userCount = await db.collection('users').countDocuments();
   if (userCount === 0) {
-    db.prepare(
-      'INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)'
-    ).run('admin', 'SJ Aura Owner', hashPassword('sjaura123'), 'owner');
+    const id = await getNextSequence(db, 'users');
+    await db.collection('users').insertOne({
+      id,
+      username: 'admin',
+      display_name: 'SJ Aura Owner',
+      password_hash: hashPassword('sjaura123'),
+      role: 'owner',
+      created_at: formatLocalDateTime(),
+    });
   }
 
-  const settingsRow = db.prepare('SELECT id, sample_initialized FROM salon_settings WHERE id = 1').get();
+  const settingsRow = await db.collection('salon_settings').findOne({ id: 1 });
   if (!settingsRow) {
-    db.prepare(
-      `INSERT INTO salon_settings (id, salon_name, tagline, phone, address, gst_number, currency_symbol, sample_initialized)
-       VALUES (1, 'SJ Aura', 'Beauty, Elegance & Care', '+91 98765 43210', '24 Rosebud Arcade, MG Road', '', '₹', 0)`
-    ).run();
+    await db.collection('salon_settings').insertOne({
+      id: 1,
+      salon_name: 'SJ Aura',
+      tagline: 'Beauty, Elegance & Care',
+      phone: '+91 98765 43210',
+      address: '24 Rosebud Arcade, MG Road',
+      gst_number: '',
+      currency_symbol: '₹',
+      sample_initialized: 0,
+      updated_at: formatLocalDateTime(),
+    });
   }
 
-  const serviceCount = db.prepare('SELECT COUNT(*) AS cnt FROM services').get().cnt;
+  const serviceCount = await db.collection('services').countDocuments();
   if (serviceCount === 0) {
-    const insertService = db.prepare(
-      'INSERT INTO services (name, category, price, is_active, is_sample) VALUES (?, ?, ?, 1, 0)'
-    );
     for (const svc of DEFAULT_SERVICES) {
-      insertService.run(svc.name, svc.category, svc.price);
+      const id = await getNextSequence(db, 'services');
+      await db.collection('services').insertOne({
+        id,
+        name: svc.name,
+        category: svc.category,
+        price: svc.price,
+        is_active: 1,
+        is_sample: 0,
+        created_at: formatLocalDateTime(),
+      });
     }
   }
 
-  const currentSettings = db.prepare('SELECT sample_initialized FROM salon_settings WHERE id = 1').get();
+  const currentSettings = await db.collection('salon_settings').findOne({ id: 1 });
   if (currentSettings && currentSettings.sample_initialized === 0 && !process.env.SKIP_SAMPLE_SEED) {
-    seedSampleData(db);
-    db.prepare('UPDATE salon_settings SET sample_initialized = 1 WHERE id = 1').run();
+    await seedSampleData(db);
+    await db.collection('salon_settings').updateOne(
+      { id: 1 },
+      { $set: { sample_initialized: 1, updated_at: formatLocalDateTime() } }
+    );
   }
 }
 
-export function seedSampleData(db) {
-  const existingSampleVisits = db.prepare('SELECT COUNT(*) AS cnt FROM visits WHERE is_sample = 1').get().cnt;
+export async function seedSampleData(db) {
+  const existingSampleVisits = await db.collection('visits').countDocuments({ is_sample: 1 });
   if (existingSampleVisits > 0) {
     return { added: false, message: 'Sample data is already loaded.' };
   }
 
-  const servicesMap = new Map();
-  for (const row of db.prepare('SELECT id, name, price FROM services').all()) {
-    servicesMap.set(row.name, row);
-  }
+  const allServices = await db.collection('services').find({}).toArray();
+  const servicesMap = new Map(allServices.map((row) => [row.name, row]));
 
   const sampleCustomers = [
     { name: 'Priya Sharma', mobile: '9876501234', notes: 'Prefers herbal hair products' },
@@ -231,20 +214,36 @@ export function seedSampleData(db) {
     { name: 'Pooja Malhotra', mobile: '9890123456', notes: 'Prefers UPI payments' },
   ];
 
-  const getOrInsertCustomer = (cust) => {
-    const existing = db.prepare('SELECT id FROM customers WHERE mobile = ?').get(cust.mobile);
-    if (existing) return existing.id;
-    const res = db.prepare(
-      'INSERT INTO customers (name, mobile, notes, is_sample) VALUES (?, ?, ?, 1)'
-    ).run(cust.name, cust.mobile, cust.notes);
-    return Number(res.lastInsertRowid);
-  };
+  const customerIds = [];
+  for (const cust of sampleCustomers) {
+    const existing = await db.collection('customers').findOne({ mobile: cust.mobile });
+    if (existing) {
+      customerIds.push(existing.id);
+    } else {
+      const id = await getNextSequence(db, 'customers');
+      await db.collection('customers').insertOne({
+        id,
+        name: cust.name,
+        mobile: cust.mobile,
+        notes: cust.notes,
+        is_sample: 1,
+        created_at: formatLocalDateTime(),
+        updated_at: formatLocalDateTime(),
+      });
+      customerIds.push(id);
+    }
+  }
 
-  const customerIds = sampleCustomers.map(getOrInsertCustomer);
-  let nextEntry = (db.prepare('SELECT COALESCE(MAX(entry_number), 100) AS max_no FROM visits').get().max_no) + 1;
+  const maxVisit = await db
+    .collection('visits')
+    .find({}, { projection: { entry_number: 1 } })
+    .sort({ entry_number: -1 })
+    .limit(1)
+    .toArray();
+  const baseEntry = Math.max(100, maxVisit[0]?.entry_number || 100);
+  await ensureCounterBase(db, 'entry_number', baseEntry);
 
   const sampleVisits = [
-    // Today's entries
     {
       custIdx: 0,
       date: shiftLocalDate(0),
@@ -300,7 +299,6 @@ export function seedSampleData(db) {
       received: 0,
       notes: 'Regular neighbourhood client — pays evening',
     },
-    // Recent past days for weekly & monthly reports + customer history
     {
       custIdx: 0,
       date: shiftLocalDate(-1),
@@ -369,145 +367,160 @@ export function seedSampleData(db) {
     },
   ];
 
-  const insertVisit = db.prepare(`
-    INSERT INTO visits (
-      entry_number, customer_id, customer_name, customer_mobile,
-      visit_date, visit_time, subtotal, discount, final_amount,
-      payment_method, payment_status, amount_received, remaining_balance, notes, is_sample
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-  `);
-  const insertVisitSvc = db.prepare(`
-    INSERT INTO visit_services (visit_id, service_id, service_name, price, quantity)
-    VALUES (?, ?, ?, ?, 1)
-  `);
-  const insertPayment = db.prepare(`
-    INSERT INTO payments (visit_id, amount, payment_method, payment_date, note, is_sample)
-    VALUES (?, ?, ?, ?, ?, 1)
-  `);
+  for (const v of sampleVisits) {
+    const cust = sampleCustomers[v.custIdx];
+    const custId = customerIds[v.custIdx];
+    let subtotal = 0;
+    const items = v.services.map((svcName) => {
+      const svc = servicesMap.get(svcName);
+      const price = svc ? svc.price : 500;
+      subtotal += price;
+      return { serviceId: svc ? svc.id : null, name: svcName, price };
+    });
 
-  db.exec('BEGIN');
-  try {
-    for (const v of sampleVisits) {
-      const cust = sampleCustomers[v.custIdx];
-      const custId = customerIds[v.custIdx];
-      let subtotal = 0;
-      const items = v.services.map((svcName) => {
-        const svc = servicesMap.get(svcName);
-        const price = svc ? svc.price : 500;
-        subtotal += price;
-        return { serviceId: svc ? svc.id : null, name: svcName, price };
+    const discount = Math.min(v.discount, subtotal);
+    const finalAmount = subtotal - discount;
+    let received = 0;
+    if (v.status === 'Paid') received = finalAmount;
+    else if (v.status === 'Partially Paid') received = Math.min(v.received ?? 0, finalAmount);
+    const remaining = finalAmount - received;
+
+    const visitId = await getNextSequence(db, 'visits');
+    const entryNumber = await getNextSequence(db, 'entry_number');
+    const now = formatLocalDateTime();
+
+    await db.collection('visits').insertOne({
+      id: visitId,
+      entry_number: entryNumber,
+      customer_id: custId,
+      customer_name: cust.name,
+      customer_mobile: cust.mobile,
+      visit_date: v.date,
+      visit_time: v.time,
+      subtotal,
+      discount,
+      final_amount: finalAmount,
+      payment_method: v.method,
+      payment_status: v.status,
+      amount_received: received,
+      remaining_balance: remaining,
+      notes: v.notes,
+      is_sample: 1,
+      created_at: now,
+      updated_at: now,
+    });
+
+    for (const item of items) {
+      const lineId = await getNextSequence(db, 'visit_services');
+      await db.collection('visit_services').insertOne({
+        id: lineId,
+        visit_id: visitId,
+        service_id: item.serviceId,
+        service_name: item.name,
+        price: item.price,
+        quantity: 1,
       });
-      const discount = Math.min(v.discount, subtotal);
-      const finalAmount = subtotal - discount;
-      let received = 0;
-      if (v.status === 'Paid') received = finalAmount;
-      else if (v.status === 'Partially Paid') received = Math.min(v.received ?? 0, finalAmount);
-      const remaining = finalAmount - received;
-
-      const res = insertVisit.run(
-        nextEntry++,
-        custId,
-        cust.name,
-        cust.mobile,
-        v.date,
-        v.time,
-        subtotal,
-        discount,
-        finalAmount,
-        v.method,
-        v.status,
-        received,
-        remaining,
-        v.notes
-      );
-      const visitId = Number(res.lastInsertRowid);
-
-      for (const item of items) {
-        insertVisitSvc.run(visitId, item.serviceId, item.name, item.price);
-      }
-      if (received > 0) {
-        insertPayment.run(visitId, received, v.method, v.date, 'Initial sample payment');
-      }
     }
 
-    const sampleExpenses = [
-      {
-        title: 'Loreal Hair Spa & Serum Stock',
-        amount: 1450,
-        date: shiftLocalDate(0),
-        category: 'Beauty products',
-        description: 'Monthly replenishment of hair spa masks and argan serum',
-      },
-      {
-        title: 'Disposable Towels & Wax Strips',
-        amount: 450,
-        date: shiftLocalDate(0),
-        category: 'Salon supplies',
-        description: 'Hygiene supplies for facial and waxing rooms',
-      },
-      {
-        title: 'Electricity Bill (Salon AC & Dryers)',
-        amount: 3200,
-        date: shiftLocalDate(-2),
-        category: 'Electricity',
-        description: 'Monthly commercial electricity bill',
-      },
-      {
-        title: 'Assistant Stylist Advance',
-        amount: 4500,
-        date: shiftLocalDate(-5),
-        category: 'Staff payments',
-        description: 'Mid-month stylist payout',
-      },
-      {
-        title: 'Herbal Tea & Guest Refreshments',
-        amount: 600,
-        date: shiftLocalDate(-9),
-        category: 'Other expenses',
-        description: 'Welcome beverages for salon guests',
-      },
-    ];
-
-    const insertExpense = db.prepare(`
-      INSERT INTO expenses (title, amount, expense_date, category, description, is_sample)
-      VALUES (?, ?, ?, ?, ?, 1)
-    `);
-    for (const exp of sampleExpenses) {
-      insertExpense.run(exp.title, exp.amount, exp.date, exp.category, exp.description);
+    if (received > 0) {
+      const payId = await getNextSequence(db, 'payments');
+      await db.collection('payments').insertOne({
+        id: payId,
+        visit_id: visitId,
+        amount: received,
+        payment_method: v.method,
+        payment_date: v.date,
+        note: 'Initial sample payment',
+        is_sample: 1,
+        created_at: now,
+      });
     }
-
-    db.exec('COMMIT');
-    return { added: true, message: 'Sample data loaded successfully.' };
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
   }
+
+  const sampleExpenses = [
+    {
+      title: 'Loreal Hair Spa & Serum Stock',
+      amount: 1450,
+      date: shiftLocalDate(0),
+      category: 'Beauty products',
+      description: 'Monthly replenishment of hair spa masks and argan serum',
+    },
+    {
+      title: 'Disposable Towels & Wax Strips',
+      amount: 450,
+      date: shiftLocalDate(0),
+      category: 'Salon supplies',
+      description: 'Hygiene supplies for facial and waxing rooms',
+    },
+    {
+      title: 'Electricity Bill (Salon AC & Dryers)',
+      amount: 3200,
+      date: shiftLocalDate(-2),
+      category: 'Electricity',
+      description: 'Monthly commercial electricity bill',
+    },
+    {
+      title: 'Assistant Stylist Advance',
+      amount: 4500,
+      date: shiftLocalDate(-5),
+      category: 'Staff payments',
+      description: 'Mid-month stylist payout',
+    },
+    {
+      title: 'Herbal Tea & Guest Refreshments',
+      amount: 600,
+      date: shiftLocalDate(-9),
+      category: 'Other expenses',
+      description: 'Welcome beverages for salon guests',
+    },
+  ];
+
+  for (const exp of sampleExpenses) {
+    const expId = await getNextSequence(db, 'expenses');
+    const now = formatLocalDateTime();
+    await db.collection('expenses').insertOne({
+      id: expId,
+      title: exp.title,
+      amount: exp.amount,
+      expense_date: exp.date,
+      category: exp.category,
+      description: exp.description,
+      is_sample: 1,
+      created_at: now,
+      updated_at: now,
+    });
+  }
+
+  return { added: true, message: 'Sample data loaded successfully.' };
 }
 
-export function removeSampleData(db) {
-  db.exec('BEGIN');
-  try {
-    const deletedPayments = db.prepare('DELETE FROM payments WHERE is_sample = 1').run().changes;
-    const deletedVisits = db.prepare('DELETE FROM visits WHERE is_sample = 1').run().changes;
-    const deletedExpenses = db.prepare('DELETE FROM expenses WHERE is_sample = 1').run().changes;
-    // Only delete sample customers who no longer have any real visits attached
-    const deletedCustomers = db.prepare(`
-      DELETE FROM customers
-      WHERE is_sample = 1
-        AND id NOT IN (SELECT DISTINCT customer_id FROM visits)
-    `).run().changes;
-    const deletedServices = db.prepare('DELETE FROM services WHERE is_sample = 1').run().changes;
+export async function removeSampleData(db) {
+  const sampleVisitDocs = await db
+    .collection('visits')
+    .find({ is_sample: 1 }, { projection: { id: 1 } })
+    .toArray();
+  const sampleVisitIds = sampleVisitDocs.map((v) => v.id);
 
-    db.exec('COMMIT');
-    return {
-      deletedVisits,
-      deletedPayments,
-      deletedExpenses,
-      deletedCustomers,
-      deletedServices,
-    };
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
+  if (sampleVisitIds.length > 0) {
+    await db.collection('visit_services').deleteMany({ visit_id: { $in: sampleVisitIds } });
   }
+
+  const payRes = await db.collection('payments').deleteMany({ is_sample: 1 });
+  const visitRes = await db.collection('visits').deleteMany({ is_sample: 1 });
+  const expRes = await db.collection('expenses').deleteMany({ is_sample: 1 });
+
+  const remainingCustomerIds = await db.collection('visits').distinct('customer_id');
+  const custRes = await db.collection('customers').deleteMany({
+    is_sample: 1,
+    id: { $nin: remainingCustomerIds },
+  });
+  const svcRes = await db.collection('services').deleteMany({ is_sample: 1 });
+
+  return {
+    deletedVisits: visitRes.deletedCount,
+    deletedPayments: payRes.deletedCount,
+    deletedExpenses: expRes.deletedCount,
+    deletedCustomers: custRes.deletedCount,
+    deletedServices: svcRes.deletedCount,
+  };
 }

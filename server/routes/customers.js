@@ -1,73 +1,120 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { getDb, stripId, stripIds } from '../db.js';
 
 const router = Router();
 
-router.get('/', (req, res) => {
-  const db = getDb();
-  const search = String(req.query.search || '').trim().toLowerCase();
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  let whereClause = '';
-  const params = [];
-  if (search) {
-    whereClause = 'WHERE LOWER(c.name) LIKE ? OR LOWER(c.mobile) LIKE ?';
-    params.push(`%${search}%`, `%${search}%`);
+function roundMoney(n) {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+}
+
+router.get('/', async (req, res) => {
+  const db = await getDb();
+  const search = String(req.query.search || '').trim();
+
+  const filter = search
+    ? {
+        $or: [
+          { name: { $regex: escapeRegex(search), $options: 'i' } },
+          { mobile: { $regex: escapeRegex(search), $options: 'i' } },
+        ],
+      }
+    : {};
+
+  const [customersRaw, visits] = await Promise.all([
+    db.collection('customers').find(filter).toArray(),
+    db
+      .collection('visits')
+      .find(
+        {},
+        { projection: { customer_id: 1, final_amount: 1, amount_received: 1, remaining_balance: 1, visit_date: 1 } }
+      )
+      .toArray(),
+  ]);
+
+  const aggByCustomer = new Map();
+  for (const v of visits) {
+    const cid = v.customer_id;
+    let entry = aggByCustomer.get(cid);
+    if (!entry) {
+      entry = { visitCount: 0, totalBilled: 0, totalSpent: 0, totalPending: 0, lastVisitDate: null };
+      aggByCustomer.set(cid, entry);
+    }
+    entry.visitCount += 1;
+    entry.totalBilled += Number(v.final_amount || 0);
+    entry.totalSpent += Number(v.amount_received || 0);
+    entry.totalPending += Number(v.remaining_balance || 0);
+    if (!entry.lastVisitDate || String(v.visit_date) > entry.lastVisitDate) {
+      entry.lastVisitDate = v.visit_date;
+    }
   }
 
-  const customers = db
-    .prepare(
-      `SELECT
-        c.*,
-        COUNT(v.id) AS visitCount,
-        COALESCE(SUM(v.final_amount), 0) AS totalBilled,
-        COALESCE(SUM(v.amount_received), 0) AS totalSpent,
-        COALESCE(SUM(v.remaining_balance), 0) AS totalPending,
-        MAX(v.visit_date) AS lastVisitDate
-      FROM customers c
-      LEFT JOIN visits v ON v.customer_id = c.id
-      ${whereClause}
-      GROUP BY c.id
-      ORDER BY COALESCE(MAX(v.visit_date), c.created_at) DESC, c.name ASC`
-    )
-    .all(...params);
+  const customers = stripIds(customersRaw)
+    .map((c) => {
+      const stats = aggByCustomer.get(c.id) || {
+        visitCount: 0,
+        totalBilled: 0,
+        totalSpent: 0,
+        totalPending: 0,
+        lastVisitDate: null,
+      };
+      return {
+        ...c,
+        visitCount: stats.visitCount,
+        totalBilled: roundMoney(stats.totalBilled),
+        totalSpent: roundMoney(stats.totalSpent),
+        totalPending: roundMoney(stats.totalPending),
+        lastVisitDate: stats.lastVisitDate,
+      };
+    })
+    .sort((a, b) => {
+      const aSort = String(a.lastVisitDate || a.created_at || '');
+      const bSort = String(b.lastVisitDate || b.created_at || '');
+      if (bSort !== aSort) return bSort.localeCompare(aSort);
+      return String(a.name).localeCompare(String(b.name));
+    });
 
   res.json({ customers });
 });
 
-router.get('/:id/history', (req, res) => {
+router.get('/:id/history', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
+  const db = await getDb();
+  const customer = stripId(await db.collection('customers').findOne({ id }));
   if (!customer) {
     return res.status(404).json({ error: 'Customer not found.' });
   }
 
-  const visits = db
-    .prepare('SELECT * FROM visits WHERE customer_id = ? ORDER BY visit_date DESC, visit_time DESC, id DESC')
-    .all(id);
+  const visits = stripIds(
+    await db
+      .collection('visits')
+      .find({ customer_id: id })
+      .sort({ visit_date: -1, visit_time: -1, id: -1 })
+      .toArray()
+  );
 
   let hydratedVisits = [];
   const serviceCounts = new Map();
 
   if (visits.length > 0) {
     const visitIds = visits.map((v) => v.id);
-    const placeholders = visitIds.map(() => '?').join(',');
-    const svcRows = db
-      .prepare(`SELECT * FROM visit_services WHERE visit_id IN (${placeholders}) ORDER BY id ASC`)
-      .all(...visitIds);
-    const payRows = db
-      .prepare(`SELECT * FROM payments WHERE visit_id IN (${placeholders}) ORDER BY id ASC`)
-      .all(...visitIds);
+    const [svcRows, payRows] = await Promise.all([
+      db.collection('visit_services').find({ visit_id: { $in: visitIds } }).sort({ id: 1 }).toArray(),
+      db.collection('payments').find({ visit_id: { $in: visitIds } }).sort({ id: 1 }).toArray(),
+    ]);
 
     const svcByVisit = new Map();
-    for (const s of svcRows) {
+    for (const s of stripIds(svcRows)) {
       if (!svcByVisit.has(s.visit_id)) svcByVisit.set(s.visit_id, []);
       svcByVisit.get(s.visit_id).push(s);
       serviceCounts.set(s.service_name, (serviceCounts.get(s.service_name) || 0) + (s.quantity || 1));
     }
 
     const payByVisit = new Map();
-    for (const p of payRows) {
+    for (const p of stripIds(payRows)) {
       if (!payByVisit.has(p.visit_id)) payByVisit.set(p.visit_id, []);
       payByVisit.get(p.visit_id).push(p);
     }
@@ -92,9 +139,9 @@ router.get('/:id/history', (req, res) => {
     customer,
     stats: {
       totalVisits: visits.length,
-      totalBilled: Math.round(totalBilled * 100) / 100,
-      totalSpent: Math.round(totalSpent * 100) / 100,
-      totalPending: Math.round(totalPending * 100) / 100,
+      totalBilled: roundMoney(totalBilled),
+      totalSpent: roundMoney(totalSpent),
+      totalPending: roundMoney(totalPending),
       lastVisitDate,
       favoriteServices,
     },

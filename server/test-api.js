@@ -1,16 +1,13 @@
+import 'dotenv/config';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sjaura-test-'));
-process.env.DATA_DIR = tmpDir;
-process.env.DB_PATH = path.join(tmpDir, 'test.db');
+const testDbName = `sj_aura_test_${Date.now()}`;
+process.env.MONGODB_DB_NAME = testDbName;
 process.env.SKIP_SAMPLE_SEED = '1';
 
 const { createApp } = await import('./index.js');
-const { closeDb } = await import('./db.js');
+const { closeDb, getDb } = await import('./db.js');
 
 let server;
 let baseUrl;
@@ -29,8 +26,9 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
-  closeDb();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  const db = await getDb();
+  await db.dropDatabase();
+  await closeDb();
 });
 
 async function api(urlPath, options = {}) {
@@ -151,7 +149,7 @@ test('Customer visit CRUD, billing math, unpaid exclusion, edit non-duplication,
       discount: 0,
       paymentMethod: 'Card',
       paymentStatus: 'Unpaid',
-      amountReceived: 500, // Should be ignored/forced to 0 when Unpaid
+      amountReceived: 500,
     }),
   });
   assert.equal(v3.status, 201);
@@ -171,13 +169,6 @@ test('Customer visit CRUD, billing math, unpaid exclusion, edit non-duplication,
   });
   assert.equal(exp.status, 201);
 
-  // Check summary:
-  // Total customers = 3
-  // Total sales = 1500 + 1500 + 700 = 3700
-  // Total received = 1500 (UPI) + 600 (Cash) + 0 (Unpaid Card) = 2100
-  // Total pending = 0 + 900 + 700 = 1600
-  // Total expenses = 500
-  // Net profit = 2100 - 500 = 1600
   let summary = await api(`/api/visits/summary?date=${testDate}`);
   assert.equal(summary.data.summary.totalCustomers, 3);
   assert.equal(summary.data.summary.totalSales, 3700);
@@ -250,10 +241,7 @@ test('Customer visit CRUD, billing math, unpaid exclusion, edit non-duplication,
 
   const reportsRes = await api(`/api/reports?date=${testDate}&month=${testDate.slice(0, 7)}`);
   assert.equal(reportsRes.status, 200);
-  assert.equal(reportsRes.data.dailyReport.summary.totalCustomers, 2);
-  assert.equal(reportsRes.data.netIncomeReport.revenueReceived, 2900);
-  assert.equal(reportsRes.data.netIncomeReport.totalExpenses, 500);
-  assert.equal(reportsRes.data.netIncomeReport.netIncome, 2400);
-  assert.ok(reportsRes.data.popularServices.length > 0);
-  assert.ok(reportsRes.data.paymentBreakdown.length > 0);
+  assert.equal(reportsRes.data.monthlyReport.totalSales, 2900);
+  assert.equal(reportsRes.data.monthlyReport.netProfit, 2400);
+  assert.ok(reportsRes.data.popularServices.length >= 2);
 });

@@ -1,7 +1,11 @@
 node_modules/
 dist/
+.vercel
 .env
 .env.local
 data/.auth_secret
 data/sj_aura.db*
 *.log
+
+.vercel
+.env*

@@ -1,66 +1,82 @@
 import { Router } from 'express';
-import { formatLocalDate, getDb } from '../db.js';
+import {
+  formatLocalDate,
+  formatLocalDateTime,
+  getDb,
+  getNextSequence,
+  stripId,
+  stripIds,
+} from '../db.js';
 
 const router = Router();
 
-router.get('/', (req, res) => {
-  const db = getDb();
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function roundMoney(n) {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+}
+
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const today = formatLocalDate();
   const date = req.query.date ? String(req.query.date) : today;
   const month = req.query.month ? String(req.query.month) : date.slice(0, 7);
   const category = req.query.category ? String(req.query.category) : 'All';
-  const search = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
+  const search = req.query.search ? String(req.query.search).trim() : '';
 
-  const dailyExpenses = db
-    .prepare('SELECT * FROM expenses WHERE expense_date = ? ORDER BY id DESC')
-    .all(date);
+  const dailyExpenses = stripIds(
+    await db.collection('expenses').find({ expense_date: date }).sort({ id: -1 }).toArray()
+  );
 
-  const monthConditions = ["substr(expense_date, 1, 7) = ?"];
-  const monthParams = [month];
-
+  const monthFilter = {
+    expense_date: { $regex: `^${escapeRegex(month)}` },
+  };
   if (category && category !== 'All') {
-    monthConditions.push('category = ?');
-    monthParams.push(category);
+    monthFilter.category = category;
   }
   if (search) {
-    monthConditions.push('(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(category) LIKE ?)');
-    monthParams.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    const q = escapeRegex(search);
+    monthFilter.$or = [
+      { title: { $regex: q, $options: 'i' } },
+      { description: { $regex: q, $options: 'i' } },
+      { category: { $regex: q, $options: 'i' } },
+    ];
   }
 
-  const monthlyExpenses = db
-    .prepare(`SELECT * FROM expenses WHERE ${monthConditions.join(' AND ')} ORDER BY expense_date DESC, id DESC`)
-    .all(...monthParams);
+  const [monthlyExpensesRaw, allMonthExpenses] = await Promise.all([
+    db.collection('expenses').find(monthFilter).sort({ expense_date: -1, id: -1 }).toArray(),
+    db.collection('expenses').find({ expense_date: { $regex: `^${escapeRegex(month)}` } }).toArray(),
+  ]);
 
-  const dailyTotal = db
-    .prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE expense_date = ?')
-    .get(date).total;
+  const dailyTotal = dailyExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  const monthlyTotal = allMonthExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
-  const monthlyTotal = db
-    .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE substr(expense_date, 1, 7) = ?")
-    .get(month).total;
+  const catMap = new Map();
+  for (const e of allMonthExpenses) {
+    const cur = catMap.get(e.category) || { category: e.category, total: 0, count: 0 };
+    cur.total += Number(e.amount || 0);
+    cur.count += 1;
+    catMap.set(e.category, cur);
+  }
 
-  const byCategory = db
-    .prepare(
-      `SELECT category, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-       FROM expenses
-       WHERE substr(expense_date, 1, 7) = ?
-       GROUP BY category
-       ORDER BY total DESC`
-    )
-    .all(month);
+  const byCategory = Array.from(catMap.values())
+    .map((c) => ({ category: c.category, total: roundMoney(c.total), count: c.count }))
+    .sort((a, b) => b.total - a.total);
 
   res.json({
     date,
     month,
-    dailyTotal: Math.round(Number(dailyTotal) * 100) / 100,
-    monthlyTotal: Math.round(Number(monthlyTotal) * 100) / 100,
+    dailyTotal: roundMoney(dailyTotal),
+    monthlyTotal: roundMoney(monthlyTotal),
     dailyExpenses,
-    monthlyExpenses,
+    monthlyExpenses: stripIds(monthlyExpensesRaw),
     byCategory,
   });
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const { title, amount, expenseDate, category = 'Other expenses', description = '' } = req.body || {};
   const cleanTitle = String(title || '').trim();
   const numAmount = Number(amount);
@@ -78,22 +94,29 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: 'Valid expense date is required.' });
   }
 
-  const db = getDb();
-  const result = db
-    .prepare(
-      `INSERT INTO expenses (title, amount, expense_date, category, description, is_sample)
-       VALUES (?, ?, ?, ?, ?, 0)`
-    )
-    .run(cleanTitle, Math.round(numAmount * 100) / 100, cleanDate, cleanCategory, cleanDesc);
+  const db = await getDb();
+  const id = await getNextSequence(db, 'expenses');
+  const now = formatLocalDateTime();
+  const doc = {
+    id,
+    title: cleanTitle,
+    amount: Math.round(numAmount * 100) / 100,
+    expense_date: cleanDate,
+    category: cleanCategory,
+    description: cleanDesc,
+    is_sample: 0,
+    created_at: now,
+    updated_at: now,
+  };
 
-  const created = db.prepare('SELECT * FROM expenses WHERE id = ?').get(result.lastInsertRowid);
-  res.status(201).json({ expense: created });
+  await db.collection('expenses').insertOne(doc);
+  res.status(201).json({ expense: stripId(doc) });
 });
 
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM expenses WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('expenses').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Expense record not found.' });
   }
@@ -115,25 +138,33 @@ router.put('/:id', (req, res) => {
     return res.status(400).json({ error: 'Valid expense date is required.' });
   }
 
-  db.prepare(
-    `UPDATE expenses SET
-      title = ?, amount = ?, expense_date = ?, category = ?, description = ?,
-      is_sample = 0, updated_at = datetime('now', 'localtime')
-    WHERE id = ?`
-  ).run(cleanTitle, Math.round(numAmount * 100) / 100, cleanDate, cleanCategory, cleanDesc, id);
+  await db.collection('expenses').updateOne(
+    { id },
+    {
+      $set: {
+        title: cleanTitle,
+        amount: Math.round(numAmount * 100) / 100,
+        expense_date: cleanDate,
+        category: cleanCategory,
+        description: cleanDesc,
+        is_sample: 0,
+        updated_at: formatLocalDateTime(),
+      },
+    }
+  );
 
-  const updated = db.prepare('SELECT * FROM expenses WHERE id = ?').get(id);
-  res.json({ expense: updated });
+  const updated = await db.collection('expenses').findOne({ id });
+  res.json({ expense: stripId(updated) });
 });
 
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM expenses WHERE id = ?').get(id);
+  const db = await getDb();
+  const existing = await db.collection('expenses').findOne({ id });
   if (!existing) {
     return res.status(404).json({ error: 'Expense record not found.' });
   }
-  db.prepare('DELETE FROM expenses WHERE id = ?').run(id);
+  await db.collection('expenses').deleteOne({ id });
   res.json({ ok: true, deletedId: id });
 });
 
