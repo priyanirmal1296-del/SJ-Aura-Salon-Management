@@ -107,3 +107,10 @@ export function requireAuth(req, res, next) {
   req.user = session;
   next();
 }
+
+export function requireOwner(req, res, next) {
+  if (!req.user || req.user.role !== 'owner') {
+    return res.status(403).json({ error: 'Owner admin access required.' });
+  }
+  next();
+}

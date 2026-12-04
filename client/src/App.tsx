@@ -23,6 +23,7 @@ import { CustomerHistoryPage } from './pages/CustomerHistoryPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { ExpensesPage } from './pages/ExpensesPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { AdminPanelPage } from './pages/AdminPanelPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 const EMPTY_SUMMARY: DailySummaryMetrics = {
@@ -257,6 +258,15 @@ export function App() {
 
         {activeSection === 'reports' && (
           <ReportsPage refreshKey={refreshKey} notify={notify} />
+        )}
+
+        {activeSection === 'admin-panel' && user.role === 'owner' && (
+          <AdminPanelPage
+            currentUser={user}
+            refreshKey={refreshKey}
+            onViewVisit={setViewingVisit}
+            notify={notify}
+          />
         )}
 
         {activeSection === 'settings' && (

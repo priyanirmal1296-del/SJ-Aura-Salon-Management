@@ -7,6 +7,7 @@ import {
   Scissors,
   Wallet,
   BarChart3,
+  ShieldCheck,
   Settings,
   LogOut,
   Menu,
@@ -27,7 +28,12 @@ interface LayoutProps {
   children: ReactNode;
 }
 
-const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }[] = [
+const NAV_ITEMS: {
+  id: NavSection;
+  label: string;
+  icon: typeof LayoutDashboard;
+  ownerOnly?: boolean;
+}[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'add-customer', label: 'Add Customer', icon: UserPlus },
   { id: 'daily-book', label: 'Daily Entry Book', icon: BookOpen },
@@ -35,6 +41,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }
   { id: 'services', label: 'Services & Prices', icon: Scissors },
   { id: 'expenses', label: 'Expenses', icon: Wallet },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
+  { id: 'admin-panel', label: 'Admin Panel', icon: ShieldCheck, ownerOnly: true },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -90,7 +97,7 @@ export function Layout({
 
       {/* Navigation Links */}
       <nav className="flex-1 px-3.5 py-5 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.filter((item) => !item.ownerOnly || user.role === 'owner').map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
           return (
@@ -122,7 +129,9 @@ export function Layout({
         <div className="flex items-center justify-between gap-2 px-2 py-1.5">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[#2C2225] truncate">{user.displayName}</p>
-            <p className="text-[11px] text-[#6E5D62] truncate">@{user.username}</p>
+            <p className="text-[11px] text-[#6E5D62] truncate">
+              @{user.username} • {user.role}
+            </p>
           </div>
           <button
             onClick={onLogout}

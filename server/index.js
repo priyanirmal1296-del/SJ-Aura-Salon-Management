@@ -3,8 +3,9 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { requireAuth } from './auth.js';
+import { requireAuth, requireOwner } from './auth.js';
 import { formatLocalDate, getDb } from './db.js';
+import adminRoutes from './routes/admin.js';
 import authRoutes from './routes/auth.js';
 import servicesRoutes from './routes/services.js';
 import visitsRoutes, { getDailySummaryData } from './routes/visits.js';
@@ -33,6 +34,7 @@ export function createApp() {
   app.use('/api/expenses', requireAuth, expensesRoutes);
   app.use('/api/reports', requireAuth, reportsRoutes);
   app.use('/api/settings', requireAuth, settingsRoutes);
+  app.use('/api/admin', requireAuth, requireOwner, adminRoutes);
 
   app.get('/api/dashboard', requireAuth, async (req, res) => {
     const db = await getDb();

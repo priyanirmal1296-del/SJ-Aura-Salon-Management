@@ -6,7 +6,51 @@ export type NavSection =
   | 'services'
   | 'expenses'
   | 'reports'
+  | 'admin-panel'
   | 'settings';
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  displayName: string;
+  role: 'owner' | 'staff';
+  created_at: string;
+}
+
+export interface AdminPaymentAuditItem extends PaymentRecord {
+  entry_number: number | null;
+  customer_name: string;
+  customer_mobile: string;
+}
+
+export interface AdminOverviewResponse {
+  totals: {
+    totalRevenueReceived: number;
+    totalSales: number;
+    totalExpenses: number;
+    netProfit: number;
+    totalPendingAmount: number;
+    pendingVisitCount: number;
+    totalVisits: number;
+    totalCustomers: number;
+    totalServices: number;
+    activeServices: number;
+    totalUsers: number;
+  };
+  collections: {
+    users: number;
+    services: number;
+    customers: number;
+    visits: number;
+    visit_services: number;
+    payments: number;
+    expenses: number;
+  };
+  databaseEngine: string;
+  users: AdminUserItem[];
+  pendingVisits: VisitRecord[];
+  recentPayments: AdminPaymentAuditItem[];
+}
 
 export interface User {
   id: number;

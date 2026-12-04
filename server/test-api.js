@@ -245,3 +245,54 @@ test('Customer visit CRUD, billing math, unpaid exclusion, edit non-duplication,
   assert.equal(reportsRes.data.monthlyReport.netProfit, 2400);
   assert.ok(reportsRes.data.popularServices.length >= 2);
 });
+
+test('Admin Panel overview, user RBAC, staff creation, password reset, and deletion', async () => {
+  const overview = await api('/api/admin/overview');
+  assert.equal(overview.status, 200);
+  assert.ok(overview.data.users.length >= 1);
+  assert.equal(overview.data.users[0].password_hash, undefined);
+  assert.equal(overview.data.totals.totalRevenueReceived, 2900);
+
+  const createdStaff = await api('/api/admin/users', {
+    method: 'POST',
+    body: JSON.stringify({
+      username: 'priya.desk',
+      displayName: 'Priya Front Desk',
+      password: 'desk1234',
+      role: 'staff',
+    }),
+  });
+  assert.equal(createdStaff.status, 201);
+  assert.equal(createdStaff.data.user.role, 'staff');
+
+  const ownerReset = await api(`/api/admin/users/${createdStaff.data.user.id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ newPassword: 'newpass99' }),
+  });
+  assert.equal(ownerReset.status, 200);
+
+  // Staff user can log in with reset password, but gets 403 on /api/admin/overview
+  const staffLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'priya.desk', password: 'newpass99' }),
+  });
+  assert.equal(staffLogin.status, 200);
+
+  const forbiddenAdmin = await api('/api/admin/overview');
+  assert.equal(forbiddenAdmin.status, 403);
+
+  // Switch back to owner admin and clean up test staff account
+  const adminLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'admin', password: 'sjaura123' }),
+  });
+  assert.equal(adminLogin.status, 200);
+
+  const selfDel = await api('/api/admin/users/1', { method: 'DELETE' });
+  assert.equal(selfDel.status, 400);
+
+  const staffDel = await api(`/api/admin/users/${createdStaff.data.user.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(staffDel.status, 200);
+});
